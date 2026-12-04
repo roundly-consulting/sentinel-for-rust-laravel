@@ -1,17 +1,17 @@
-//! Package Template for Laravel Rust.
+//! Sentinel for Laravel Rust.
 //!
 //! The public API comes in three layers that run the same code:
 //!
-//! - [`package_template()`]: the facade stand-in, resolving the [`PackageTemplateApi`] contract
-//!   from the container (a test can swap in [`PackageTemplateFake`]);
-//! - [`PackageTemplateManager`]: the contract's implementation, for dependency injection;
+//! - [`sentinel()`]: the facade stand-in, resolving the [`SentinelApi`] contract
+//!   from the container (a test can swap in [`SentinelFake`]);
+//! - [`SentinelManager`]: the contract's implementation, for dependency injection;
 //! - [`actions`]: the use cases themselves.
 //!
-//! Register [`PackageTemplateServiceProvider`] in your application:
+//! Register [`SentinelServiceProvider`] in your application:
 //!
 //! ```ignore
 //! Application::configure().with_providers(|providers| {
-//!     providers.add(package_template_for_rust_laravel::PackageTemplateServiceProvider);
+//!     providers.add(sentinel_for_rust_laravel::SentinelServiceProvider);
 //! });
 //! ```
 
@@ -24,16 +24,16 @@ mod fake;
 mod manager;
 mod provider;
 
-pub use config::PackageTemplateConfig;
-pub use contract::PackageTemplateApi;
-pub use fake::PackageTemplateFake;
-pub use manager::PackageTemplateManager;
-pub use provider::PackageTemplateServiceProvider;
+pub use config::SentinelConfig;
+pub use contract::SentinelApi;
+pub use fake::SentinelFake;
+pub use manager::SentinelManager;
+pub use provider::SentinelServiceProvider;
 
-/// The translation namespace: `package-template::messages.greeting`.
-pub const NAMESPACE: &str = "package-template";
+/// The translation namespace: `sentinel::messages.greeting`.
+pub const NAMESPACE: &str = "sentinel";
 
 /// The package's API, as registered in the container: the manager, or a fake in tests.
-pub async fn package_template() -> laravel::Result<Inject<dyn PackageTemplateApi>> {
-    laravel::resolve::<dyn PackageTemplateApi>().await
+pub async fn sentinel() -> laravel::Result<Inject<dyn SentinelApi>> {
+    laravel::resolve::<dyn SentinelApi>().await
 }

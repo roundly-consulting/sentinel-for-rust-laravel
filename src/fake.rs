@@ -2,22 +2,22 @@ use std::sync::Mutex;
 
 use package_toolkit_for_rust_laravel::async_trait;
 
-use crate::PackageTemplateApi;
+use crate::SentinelApi;
 
 /// A test double for the package's API: records every call, answers without side effects.
 ///
 /// ```ignore
-/// let fake = Arc::new(PackageTemplateFake::default());
-/// app.swap_as(fake.clone() as Arc<dyn PackageTemplateApi>);
+/// let fake = Arc::new(SentinelFake::default());
+/// app.swap_as(fake.clone() as Arc<dyn SentinelApi>);
 /// // … run the code under test …
 /// fake.assert_greeted("Ada");
 /// ```
 #[derive(Debug, Default)]
-pub struct PackageTemplateFake {
+pub struct SentinelFake {
     greeted: Mutex<Vec<String>>,
 }
 
-impl PackageTemplateFake {
+impl SentinelFake {
     /// The names greeted so far.
     pub fn greeted(&self) -> Vec<String> {
         self.greeted.lock().map_or_else(|_| Vec::new(), |names| names.clone())
@@ -50,7 +50,7 @@ impl PackageTemplateFake {
 }
 
 #[async_trait]
-impl PackageTemplateApi for PackageTemplateFake {
+impl SentinelApi for SentinelFake {
     async fn greet(&self, name: &str) -> laravel::Result<String> {
         if let Ok(mut greeted) = self.greeted.lock() {
             greeted.push(name.to_owned());

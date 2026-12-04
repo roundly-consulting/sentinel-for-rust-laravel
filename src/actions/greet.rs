@@ -1,16 +1,16 @@
 use package_toolkit_for_rust_laravel::translation;
 
-use crate::PackageTemplateConfig;
+use crate::SentinelConfig;
 
 /// Greets someone in the current locale.
 #[derive(Debug, Clone)]
 pub struct Greet {
-    config: PackageTemplateConfig,
+    config: SentinelConfig,
 }
 
 impl Greet {
     /// The action, with the package's settings.
-    pub fn new(config: PackageTemplateConfig) -> Self {
+    pub fn new(config: SentinelConfig) -> Self {
         Self { config }
     }
 
