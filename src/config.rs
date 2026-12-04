@@ -1,10 +1,764 @@
-use laravel::config::Section;
-use package_toolkit_for_rust_laravel::config::Ranged;
+//! The package settings (`SENTINEL_*`), the PHP twin's `config/sentinel.php`.
+//!
+//! The PHP twin's env variables keep their names. Key rings and signature profiles are typed
+//! structs: the two default rings (`default`, `http`) read the PHP env variables; hosts add rings
+//! and profiles in code with `config.section_mut::<SentinelConfig>()`.
 
-/// The package's settings, read from the environment.
-#[derive(Clone, Debug, Section)]
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use laravel::config::{Env, Section};
+use package_toolkit_for_rust_laravel::config::Secret;
+
+use crate::enums::{Algorithm, DigestAlgorithm, TamperedWritePolicy};
+use crate::error::SentinelError;
+use crate::http::components;
+use crate::support::identifiers;
+
+/// A flag that reads `true`, `1`, `yes` and `on` as on (PHP's `filter_var` booleans).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Flag(pub bool);
+
+impl FromStr for Flag {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(Self(true)),
+            "" | "0" | "false" | "no" | "off" => Ok(Self(false)),
+            other => Err(format!("[{other}] is not a boolean")),
+        }
+    }
+}
+
+/// One key ring.
+#[derive(Clone)]
+pub struct RingConfig {
+    /// `config`, `database` or `chain`.
+    pub driver: String,
+    /// The algorithms its keys may use.
+    pub algorithms: Vec<Algorithm>,
+    /// The configured key's id (`config` driver).
+    pub key_id: Option<String>,
+    /// The configured key's algorithm.
+    pub algorithm: Algorithm,
+    /// The configured private material (`base64:`).
+    pub key: Option<Secret>,
+    /// The configured public material (`base64:`).
+    pub public_key: Option<String>,
+    /// Verify-only keys: `kid|algorithm|base64:…`, comma-separated.
+    pub previous: Secret,
+    /// The drivers of a `chain` ring, in order.
+    pub drivers: Vec<String>,
+}
+
+impl fmt::Debug for RingConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RingConfig")
+            .field("driver", &self.driver)
+            .field("key_id", &self.key_id)
+            .field("algorithm", &self.algorithm)
+            .field("key", &"[redacted]")
+            .field("previous", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl RingConfig {
+    /// A ring with the given driver, every algorithm allowed, and no configured key.
+    pub fn new(driver: impl Into<String>) -> Self {
+        Self {
+            driver: driver.into(),
+            algorithms: Algorithm::ALL.to_vec(),
+            key_id: None,
+            algorithm: Algorithm::HmacSha256,
+            key: None,
+            public_key: None,
+            previous: Secret::default(),
+            drivers: vec!["config".to_owned(), "database".to_owned()],
+        }
+    }
+
+    /// Whether the ring allows `algorithm`.
+    pub fn allows(&self, algorithm: Algorithm) -> bool {
+        self.algorithms.contains(&algorithm)
+    }
+}
+
+/// The key rings, by name.
+#[derive(Debug, Clone)]
+pub struct Rings(pub BTreeMap<String, RingConfig>);
+
+fn blank(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
+fn ring_from_env(env: &Env, prefix: &str, driver: &str, algorithms: &[Algorithm], previous: &str) -> RingConfig {
+    let read = |name: &str| blank(env.get::<String>(&format!("{prefix}{name}")));
+    RingConfig {
+        driver: read("KEY_DRIVER").unwrap_or_else(|| driver.to_owned()),
+        algorithms: algorithms.to_vec(),
+        key_id: read("KEY_ID"),
+        algorithm: read("ALGORITHM")
+            .and_then(|name| Algorithm::from_value(&name))
+            .unwrap_or(Algorithm::HmacSha256),
+        key: read("KEY").map(Secret::new),
+        public_key: read("PUBLIC_KEY"),
+        previous: Secret::new(blank(env.get::<String>(previous)).unwrap_or_default()),
+        drivers: vec!["config".to_owned(), "database".to_owned()],
+    }
+}
+
+fn rings_from_env(env: &Env) -> Option<Rings> {
+    let http = [
+        Algorithm::HmacSha256,
+        Algorithm::Ed25519,
+        Algorithm::EcdsaP256Sha256,
+        Algorithm::EcdsaP384Sha384,
+    ];
+    let mut rings = BTreeMap::new();
+    rings.insert(
+        "default".to_owned(),
+        ring_from_env(env, "SENTINEL_", "config", Algorithm::ALL, "SENTINEL_PREVIOUS_KEYS"),
+    );
+    rings.insert(
+        "http".to_owned(),
+        ring_from_env(env, "SENTINEL_HTTP_", "database", &http, "SENTINEL_HTTP_KEYS"),
+    );
+    Some(Rings(rings))
+}
+
+impl Default for Rings {
+    fn default() -> Self {
+        rings_from_env(&Env::default()).unwrap_or(Self(BTreeMap::new()))
+    }
+}
+
+/// An inbound RFC 9421 profile (`sentinel.signatures.profiles.<name>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureProfile {
+    /// The key ring key ids resolve in.
+    pub ring: String,
+    /// The label to verify (none: the only one, or the one with the tag).
+    pub label: Option<String>,
+    /// The `tag` a signature must carry.
+    pub tag: Option<String>,
+    /// The components every signature must cover.
+    pub components: Vec<String>,
+    /// Require `@query` whenever there's a query.
+    pub require_query: bool,
+    /// Require `content-digest` whenever there's a body.
+    pub require_content_digest: bool,
+    /// Require a nonce (replays are refused).
+    pub require_nonce: bool,
+    /// How old `created` may be, in seconds (1..=86400).
+    pub max_age: i64,
+    /// The clock skew allowed, in seconds (0..=3600).
+    pub clock_skew: i64,
+    /// The algorithms accepted.
+    pub algorithms: Vec<Algorithm>,
+    /// Accept keys that can sign (refused by default: inbound keys are the partners').
+    pub accept_signing_keys: bool,
+}
+
+impl Default for SignatureProfile {
+    fn default() -> Self {
+        Self {
+            ring: "http".to_owned(),
+            label: None,
+            tag: None,
+            components: vec!["@method".to_owned(), "@authority".to_owned(), "@path".to_owned()],
+            require_query: true,
+            require_content_digest: true,
+            require_nonce: true,
+            max_age: 300,
+            clock_skew: 30,
+            algorithms: vec![
+                Algorithm::HmacSha256,
+                Algorithm::Ed25519,
+                Algorithm::EcdsaP256Sha256,
+                Algorithm::EcdsaP384Sha384,
+            ],
+            accept_signing_keys: false,
+        }
+    }
+}
+
+impl SignatureProfile {
+    /// Whether the profile accepts `algorithm`.
+    pub fn allows(&self, algorithm: Algorithm) -> bool {
+        self.algorithms.contains(&algorithm)
+    }
+}
+
+/// The inbound profiles, by name.
+#[derive(Debug, Clone)]
+pub struct Profiles(pub BTreeMap<String, SignatureProfile>);
+
+impl Default for Profiles {
+    fn default() -> Self {
+        Self(BTreeMap::from([("default".to_owned(), SignatureProfile::default())]))
+    }
+}
+
+/// Outbound signing defaults (`sentinel.signatures.outbound`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outbound {
+    /// The ring of the signing keys.
+    pub ring: String,
+    /// The signature label.
+    pub label: String,
+    /// The components to cover (absent ones are skipped).
+    pub components: Vec<String>,
+    /// The `Content-Digest` algorithm.
+    pub digest: DigestAlgorithm,
+    /// `expires` after `created`, in seconds.
+    pub expires_in: Option<i64>,
+    /// The `tag` parameter.
+    pub tag: Option<String>,
+    /// Include the `alg` parameter.
+    pub include_alg: bool,
+}
+
+impl Default for Outbound {
+    fn default() -> Self {
+        Self {
+            ring: "http".to_owned(),
+            label: "sig1".to_owned(),
+            components: [
+                "@method",
+                "@authority",
+                "@path",
+                "@query",
+                "content-digest",
+                "content-type",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            digest: DigestAlgorithm::Sha256,
+            expires_in: None,
+            tag: None,
+            include_alg: false,
+        }
+    }
+}
+
+/// Idempotency settings (`sentinel.idempotency`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyConfig {
+    /// The request header.
+    pub header: String,
+    /// The replay marker header.
+    pub replay_header: String,
+    /// The methods the middleware guards.
+    pub methods: Vec<String>,
+    /// Seconds a key lives.
+    pub ttl: i64,
+    /// Seconds a claim holds before another request may take over.
+    pub lock_seconds: i64,
+    /// The shortest key.
+    pub min_length: usize,
+    /// The longest key.
+    pub max_length: usize,
+    /// Accept a bare (unquoted) key.
+    pub accept_unquoted: bool,
+    /// Store 4xx responses.
+    pub store_client_errors: bool,
+    /// Store 5xx responses.
+    pub store_server_errors: bool,
+    /// Encrypt stored responses.
+    pub encrypt: bool,
+    /// The largest response stored.
+    pub max_response_bytes: usize,
+    /// The response headers stored and replayed.
+    pub replayed_headers: Vec<String>,
+    /// Run the handler and store its response in one transaction.
+    pub transactional: bool,
+}
+
+impl Default for IdempotencyConfig {
+    fn default() -> Self {
+        Self {
+            header: "Idempotency-Key".to_owned(),
+            replay_header: "Idempotent-Replayed".to_owned(),
+            methods: vec!["POST".to_owned(), "PATCH".to_owned()],
+            ttl: 86_400,
+            lock_seconds: 60,
+            min_length: 16,
+            max_length: 255,
+            accept_unquoted: true,
+            store_client_errors: true,
+            store_server_errors: false,
+            encrypt: true,
+            max_response_bytes: 1_048_576,
+            replayed_headers: [
+                "content-type",
+                "content-language",
+                "location",
+                "etag",
+                "last-modified",
+                "cache-control",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            transactional: false,
+        }
+    }
+}
+
+/// The package's settings.
+#[derive(Debug, Clone, Section)]
 pub struct SentinelConfig {
-    /// How many times a greeting may repeat the name (`SENTINEL_REPEAT`, 1–5).
-    #[env("SENTINEL_REPEAT", default = "1")]
-    pub repeat: Ranged<1, 5>,
+    /// Run the package migrations (`SENTINEL_RUN_MIGRATIONS`).
+    #[env("SENTINEL_RUN_MIGRATIONS", default = true)]
+    pub run_migrations: bool,
+
+    /// The domain separator bound into every seal, ledger entry and checkpoint (`SENTINEL_CONTEXT`).
+    #[env("SENTINEL_CONTEXT", default = "")]
+    pub context: String,
+
+    /// The id type of sealed models (`SENTINEL_KEY_TYPE`): only `bigint` is supported.
+    #[env("SENTINEL_KEY_TYPE", default = "bigint")]
+    pub key_type: String,
+
+    /// The id type of actors, key owners and nonce subjects (`SENTINEL_ACTOR_KEY_TYPE`).
+    #[env("SENTINEL_ACTOR_KEY_TYPE", default = "bigint")]
+    pub actor_key_type: String,
+
+    /// The ring seals use (`SENTINEL_DEFAULT_RING`).
+    #[env("SENTINEL_DEFAULT_RING", default = "default")]
+    pub default_ring: String,
+
+    /// Revoked keys, `ring:kid,…` (`SENTINEL_REVOKED_KEYS`); beats every driver.
+    #[env("SENTINEL_REVOKED_KEYS", default = "")]
+    pub revoked: String,
+
+    /// Refuse database keys whose envelope doesn't bind the label (`SENTINEL_REQUIRE_BOUND_LABEL`).
+    #[env("SENTINEL_REQUIRE_BOUND_LABEL", default = Flag(false))]
+    pub require_bound_label: Flag,
+
+    /// The key rings.
+    #[env(with = rings_from_env)]
+    pub rings: Rings,
+
+    /// What a write on a row that isn't intact does (`SENTINEL_ON_TAMPERED_WRITE`).
+    #[env("SENTINEL_ON_TAMPERED_WRITE", default = "refuse")]
+    pub on_tampered_write: String,
+
+    /// Store per-field tags (`SENTINEL_FIELD_TAGS`).
+    #[env("SENTINEL_FIELD_TAGS", default = Flag(true))]
+    pub field_tags: Flag,
+
+    /// The longest acknowledgement, unseal or baseline reason.
+    #[section(default = 1000)]
+    pub reason_max_length: usize,
+
+    /// Retries of Sentinel's own transactions.
+    #[section(default = 3)]
+    pub transaction_attempts: u32,
+
+    /// Also compare seals with the ledger (`SENTINEL_VERIFY_LEDGER`).
+    #[env("SENTINEL_VERIFY_LEDGER", default = Flag(true))]
+    pub check_ledger: Flag,
+
+    /// An outdated seal over intact data counts as intact (`SENTINEL_OUTDATED_IS_INTACT`).
+    #[env("SENTINEL_OUTDATED_IS_INTACT", default = Flag(true))]
+    pub outdated_is_intact: Flag,
+
+    /// Keep the ledger (`SENTINEL_LEDGER`).
+    #[env("SENTINEL_LEDGER", default = Flag(true))]
+    pub ledger: Flag,
+
+    /// The ring of ledger and checkpoint MACs (`SENTINEL_LEDGER_RING`).
+    #[env("SENTINEL_LEDGER_RING", default = "default")]
+    pub ledger_ring: String,
+
+    /// Entries per checkpoint.
+    #[section(default = 1000)]
+    pub ledger_batch_size: usize,
+
+    /// Seconds entries may wait for a checkpoint before `ledger verify` warns.
+    #[section(default = 600)]
+    pub backlog_warning_seconds: i64,
+
+    /// External anchors, comma-separated: `cache`, `filesystem`, `log` (`SENTINEL_ANCHORS`).
+    #[env("SENTINEL_ANCHORS", default = "")]
+    pub anchors: String,
+
+    /// The cache key of the `cache` anchor.
+    #[section(default = "sentinel:ledger:anchor".to_owned())]
+    pub anchor_cache_key: String,
+
+    /// The storage disk of the `filesystem` anchor (`SENTINEL_ANCHOR_DISK`).
+    #[env("SENTINEL_ANCHOR_DISK", default = "local")]
+    pub anchor_disk: String,
+
+    /// The folder of the `filesystem` anchor (`SENTINEL_ANCHOR_PATH`).
+    #[env("SENTINEL_ANCHOR_PATH", default = "sentinel/anchors")]
+    pub anchor_path: String,
+
+    /// Idempotency settings (`SENTINEL_IDEMPOTENCY_TTL`, `…_ACCEPT_UNQUOTED`, `…_ENCRYPT` and code).
+    #[env(with = idempotency_from_env)]
+    pub idempotency: IdempotencyConfig,
+
+    /// Seconds an issued nonce lives.
+    #[section(default = 900)]
+    pub nonce_ttl: i64,
+
+    /// The length of an issued nonce, in base64url characters.
+    #[section(default = 43)]
+    pub nonce_length: usize,
+
+    /// The base of problem `type` URIs (`SENTINEL_PROBLEM_TYPE_BASE`).
+    #[env("SENTINEL_PROBLEM_TYPE_BASE")]
+    pub problem_type_base: Option<String>,
+
+    /// The profile `verify_signature` uses without one.
+    #[section(default = "default".to_owned())]
+    pub default_profile: String,
+
+    /// The inbound profiles.
+    #[section(default = Profiles::default())]
+    pub profiles: Profiles,
+
+    /// Outbound signing defaults.
+    #[section(default = Outbound::default())]
+    pub outbound: Outbound,
+
+    /// Add `Accept-Signature` to 401 answers (`SENTINEL_ADVERTISE_SIGNATURE`).
+    #[env("SENTINEL_ADVERTISE_SIGNATURE", default = Flag(true))]
+    pub advertise: Flag,
+
+    /// Register the upkeep schedule (`SENTINEL_SCHEDULE`).
+    #[env("SENTINEL_SCHEDULE", default = Flag(true))]
+    pub schedule: Flag,
+
+    /// How often `sentinel:checkpoint` runs (`SENTINEL_SCHEDULE_CHECKPOINT`).
+    #[env("SENTINEL_SCHEDULE_CHECKPOINT", default = "everyMinute")]
+    pub schedule_checkpoint: String,
+
+    /// How often `sentinel:verify` runs (`SENTINEL_SCHEDULE_VERIFY`).
+    #[env("SENTINEL_SCHEDULE_VERIFY", default = "daily")]
+    pub schedule_verify: String,
+
+    /// How often `sentinel:prune` runs (`SENTINEL_SCHEDULE_PRUNE`).
+    #[env("SENTINEL_SCHEDULE_PRUNE", default = "daily")]
+    pub schedule_prune: String,
+}
+
+fn idempotency_from_env(env: &Env) -> Option<IdempotencyConfig> {
+    let mut config = IdempotencyConfig::default();
+    if let Some(ttl) = env.get::<i64>("SENTINEL_IDEMPOTENCY_TTL") {
+        config.ttl = ttl;
+    }
+    if let Some(Flag(flag)) = env.get::<Flag>("SENTINEL_IDEMPOTENCY_ACCEPT_UNQUOTED") {
+        config.accept_unquoted = flag;
+    }
+    if let Some(Flag(flag)) = env.get::<Flag>("SENTINEL_IDEMPOTENCY_ENCRYPT") {
+        config.encrypt = flag;
+    }
+    if let Some(Flag(flag)) = env.get::<Flag>("SENTINEL_IDEMPOTENCY_TRANSACTIONAL") {
+        config.transactional = flag;
+    }
+    Some(config)
+}
+
+/// The schedule frequencies PHP accepts.
+pub const FREQUENCIES: &[&str] = &[
+    "off",
+    "everyMinute",
+    "everyTwoMinutes",
+    "everyFiveMinutes",
+    "everyTenMinutes",
+    "everyFifteenMinutes",
+    "everyThirtyMinutes",
+    "hourly",
+    "everyTwoHours",
+    "everyThreeHours",
+    "everyFourHours",
+    "everySixHours",
+    "daily",
+    "weekly",
+];
+
+impl SentinelConfig {
+    /// The current settings.
+    #[must_use]
+    pub fn current() -> Self {
+        laravel::config().section::<Self>().clone()
+    }
+
+    /// A ring's settings.
+    ///
+    /// # Errors
+    ///
+    /// A ring that isn't configured.
+    pub fn ring(&self, name: &str) -> Result<&RingConfig, SentinelError> {
+        self.rings
+            .0
+            .get(name)
+            .ok_or_else(|| SentinelError::UnknownRing(name.to_owned()))
+    }
+
+    /// The revoked keys, `ring:kid`.
+    pub fn revoked_keys(&self) -> Vec<String> {
+        identifiers::csv(&self.revoked)
+    }
+
+    /// A profile by name (the default one without a name).
+    ///
+    /// # Errors
+    ///
+    /// An unknown profile.
+    pub fn profile(&self, name: Option<&str>) -> Result<&SignatureProfile, SentinelError> {
+        let name = name.unwrap_or(&self.default_profile);
+        self.profiles
+            .0
+            .get(name)
+            .ok_or_else(|| SentinelError::config(format!("signatures.profiles.{name}"), "is not a configured profile"))
+    }
+
+    /// The rings HTTP message signatures use (inbound profiles and outbound).
+    pub fn signature_rings(&self) -> Vec<String> {
+        let mut rings = vec![self.outbound.ring.clone()];
+        for profile in self.profiles.0.values() {
+            if !rings.contains(&profile.ring) {
+                rings.push(profile.ring.clone());
+            }
+        }
+        rings
+    }
+
+    /// The rings the ledger and checkpoints use (the ledger ring and the default ring).
+    pub fn ledger_rings(&self) -> Vec<String> {
+        let mut rings = vec![self.ledger_ring.clone()];
+        if !rings.contains(&self.default_ring) {
+            rings.push(self.default_ring.clone());
+        }
+        rings
+    }
+
+    /// The anchors configured.
+    pub fn anchor_names(&self) -> Vec<String> {
+        identifiers::csv(&self.anchors)
+    }
+
+    /// The tampered-write policy.
+    pub fn tampered_write_policy(&self) -> TamperedWritePolicy {
+        TamperedWritePolicy::from_value(self.on_tampered_write.trim()).unwrap_or(TamperedWritePolicy::Refuse)
+    }
+
+    /// Checks every setting, with PHP's messages.
+    ///
+    /// # Errors
+    ///
+    /// The first setting that isn't valid.
+    pub fn validate(&self) -> Result<(), SentinelError> {
+        if self.key_type.trim() != "bigint" || self.actor_key_type.trim() != "bigint" {
+            return Err(SentinelError::config(
+                "key_type",
+                "must be \"bigint\": uuid and ulid keys are not supported by the Rust twin yet",
+            ));
+        }
+        if TamperedWritePolicy::from_value(self.on_tampered_write.trim()).is_none() {
+            return Err(SentinelError::config(
+                "sealing.on_tampered_write",
+                "must be refuse, reseal or skip",
+            ));
+        }
+        for entry in self.revoked_keys() {
+            let valid = entry
+                .split_once(':')
+                .is_some_and(|(ring, kid)| identifiers::is_ring(ring) && identifiers::is_key_id(kid));
+            if !valid {
+                return Err(SentinelError::config(
+                    "keys.revoked",
+                    "must be a comma-separated list of ring:kid entries",
+                ));
+            }
+        }
+        for (name, ring) in &self.rings.0 {
+            validate_ring(name, ring)?;
+        }
+        self.ring(&self.default_ring)?;
+        self.ring(&self.ledger_ring)?;
+        for (name, profile) in &self.profiles.0 {
+            validate_profile(self, name, profile)?;
+        }
+        self.profile(None)?;
+        validate_outbound(self)?;
+        for anchor in self.anchor_names() {
+            if !["cache", "filesystem", "log"].contains(&anchor.as_str()) {
+                return Err(SentinelError::config(
+                    "ledger.anchors",
+                    format!("names the unknown anchor [{anchor}]; use cache, filesystem or log"),
+                ));
+            }
+        }
+        for (key, value) in [
+            ("schedule.checkpoint", &self.schedule_checkpoint),
+            ("schedule.verify", &self.schedule_verify),
+            ("schedule.prune", &self.schedule_prune),
+        ] {
+            if !FREQUENCIES.contains(&value.trim()) {
+                return Err(SentinelError::config(key, "must be a scheduler frequency or off"));
+            }
+        }
+        let idempotency = &self.idempotency;
+        if idempotency.min_length < 1 || idempotency.max_length < idempotency.min_length || idempotency.max_length > 255
+        {
+            return Err(SentinelError::config(
+                "idempotency.min_length",
+                "must be between 1 and max_length (at most 255)",
+            ));
+        }
+        if idempotency.ttl < 1 || idempotency.lock_seconds < 1 {
+            return Err(SentinelError::config(
+                "idempotency.ttl",
+                "must be a positive number of seconds",
+            ));
+        }
+        if self.nonce_ttl < 1 || !(22..=128).contains(&self.nonce_length) {
+            return Err(SentinelError::config("nonces.length", "must be between 22 and 128"));
+        }
+        Ok(())
+    }
+}
+
+fn validate_ring(name: &str, ring: &RingConfig) -> Result<(), SentinelError> {
+    if !identifiers::is_ring(name) {
+        return Err(SentinelError::config(
+            format!("keys.rings.{name}"),
+            "must be named [a-z][a-z0-9_-]{0,63}",
+        ));
+    }
+    let drivers: &[&str] = &["config", "database", "chain"];
+    if !drivers.contains(&ring.driver.as_str()) {
+        return Err(SentinelError::config(
+            format!("keys.rings.{name}.driver"),
+            format!("names the unknown driver [{}]", ring.driver),
+        ));
+    }
+    if ring.driver == "chain"
+        && (ring.drivers.is_empty()
+            || ring
+                .drivers
+                .iter()
+                .any(|driver| !["config", "database"].contains(&driver.as_str())))
+    {
+        return Err(SentinelError::config(
+            format!("keys.rings.{name}.drivers"),
+            "must list config and/or database",
+        ));
+    }
+    if ring.algorithms.is_empty() {
+        return Err(SentinelError::config(
+            format!("keys.rings.{name}.algorithms"),
+            "must list at least one algorithm",
+        ));
+    }
+    if let Some(key_id) = &ring.key_id
+        && !identifiers::is_key_id(key_id)
+    {
+        return Err(SentinelError::config(
+            format!("keys.rings.{name}.key_id"),
+            "must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_profile(config: &SentinelConfig, name: &str, profile: &SignatureProfile) -> Result<(), SentinelError> {
+    let prefix = format!("signatures.profiles.{name}");
+    if !identifiers::is_ring(name) {
+        return Err(SentinelError::config(prefix, "must be named [a-z][a-z0-9_-]{0,63}"));
+    }
+    if !config.rings.0.contains_key(&profile.ring) {
+        return Err(SentinelError::config(
+            format!("{prefix}.ring"),
+            "must name a configured key ring",
+        ));
+    }
+    if let Some(label) = &profile.label
+        && !components::is_label(label)
+    {
+        return Err(SentinelError::config(
+            format!("{prefix}.label"),
+            "must be a signature label ([a-z*][a-z0-9_-.*]*) or null",
+        ));
+    }
+    if let Some(tag) = &profile.tag
+        && !components::is_tag(tag)
+    {
+        return Err(SentinelError::config(
+            format!("{prefix}.tag"),
+            "must be a printable ASCII string or null",
+        ));
+    }
+    components::validate_list(&format!("{prefix}.components"), &profile.components)?;
+    if !(1..=86_400).contains(&profile.max_age) {
+        return Err(SentinelError::config(
+            format!("{prefix}.max_age"),
+            "must be an integer between 1 and 86400",
+        ));
+    }
+    if !(0..=3_600).contains(&profile.clock_skew) {
+        return Err(SentinelError::config(
+            format!("{prefix}.clock_skew"),
+            "must be an integer between 0 and 3600",
+        ));
+    }
+    if profile.algorithms.is_empty()
+        || profile
+            .algorithms
+            .iter()
+            .any(|algorithm| !algorithm.is_http_registered())
+    {
+        return Err(SentinelError::config(
+            format!("{prefix}.algorithms"),
+            "must list RFC 9421 algorithms (hmac-sha256, ed25519, ecdsa-p256-sha256, ecdsa-p384-sha384)",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_outbound(config: &SentinelConfig) -> Result<(), SentinelError> {
+    let outbound = &config.outbound;
+    if !config.rings.0.contains_key(&outbound.ring) {
+        return Err(SentinelError::config(
+            "signatures.outbound.ring",
+            "must name a configured key ring",
+        ));
+    }
+    if !components::is_label(&outbound.label) {
+        return Err(SentinelError::config(
+            "signatures.outbound.label",
+            "must be a signature label ([a-z*][a-z0-9_-.*]*)",
+        ));
+    }
+    components::validate_list("signatures.outbound.components", &outbound.components)?;
+    if outbound.components.is_empty() {
+        return Err(SentinelError::config(
+            "signatures.outbound.components",
+            "must be a non-empty list of component names",
+        ));
+    }
+    if outbound
+        .expires_in
+        .is_some_and(|seconds| !(1..=86_400).contains(&seconds))
+    {
+        return Err(SentinelError::config(
+            "signatures.outbound.expires_in",
+            "must be between 1 and 86400 seconds or null",
+        ));
+    }
+    if outbound.tag.as_deref().is_some_and(|tag| !components::is_tag(tag)) {
+        return Err(SentinelError::config(
+            "signatures.outbound.tag",
+            "must be a printable ASCII string or null",
+        ));
+    }
+    Ok(())
 }

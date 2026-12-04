@@ -1,0 +1,11 @@
+# Test vectors, not credentials: the PHP twin's generated contract goldens (RFC 9421 Appendix B.1 test
+# keys, throwaway MAC secrets, idempotency test keys). Everything else in the repo is still scanned with
+# the default rules.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Sentinel contract goldens"
+paths = [
+  '''^tests/goldens/contract/[a-z0-9.-]+\.json$''',
+]

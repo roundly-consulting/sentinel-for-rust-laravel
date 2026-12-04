@@ -1,16 +1,24 @@
-use std::sync::Arc;
+//! The service provider: config, translations, the API, migrations, commands, middleware and the
+//! upkeep schedule.
 
 use laravel::config::{Config, Env};
-use laravel::container::Registrar;
+use laravel::container::{Container, Registrar};
 use laravel::embed::Embedded;
 use laravel::foundation::ServiceProvider;
-use package_toolkit_for_rust_laravel::translation;
+use package_toolkit_for_rust_laravel::{reference, translation};
 
-use crate::{NAMESPACE, SentinelApi, SentinelManager};
+use crate::NAMESPACE;
+use crate::config::SentinelConfig;
 
 static LANG: Embedded = laravel::embed!("resources/lang");
 
-/// Registers the package: its config, translations and API.
+laravel::db::migrations!(fn migrations = "database/migrations");
+
+/// Registers the package.
+///
+/// ```ignore
+/// providers.add(SentinelServiceProvider);
+/// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SentinelServiceProvider;
 
@@ -21,7 +29,18 @@ impl ServiceProvider for SentinelServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
+        app.discover(env!("CARGO_CRATE_NAME"));
         translation::register(NAMESPACE, &LANG);
-        app.instance_as(Arc::new(SentinelManager) as Arc<dyn SentinelApi>);
+        reference::register_default(app);
+        crate::manager::register(app);
+        if app.config().section::<SentinelConfig>().run_migrations {
+            app.migrations().add(migrations());
+        }
+        crate::schedule::register(app);
+    }
+
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        app.config().section::<SentinelConfig>().validate()?;
+        Ok(())
     }
 }

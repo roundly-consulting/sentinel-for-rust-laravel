@@ -1,0 +1,783 @@
+//! Idempotency keys (draft-ietf-httpapi-idempotency-key-header-07): key parsing, fingerprints,
+//! stored responses and the database store's state machine (PHP's `Idempotency` namespace).
+
+use bytes::Bytes;
+use crypto_for_rust_laravel::codec::{base64, base64url};
+use crypto_for_rust_laravel::hash::{Digest, HashAlgorithm, constant_time_equals};
+use crypto_for_rust_laravel::random;
+use laravel::db::{self, values};
+use laravel::time::{SignedDuration, Timestamp};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::canonical::{Jv, binary_safe, encode};
+use crate::config::{IdempotencyConfig, SentinelConfig};
+use crate::enums::{IdempotencyOutcome, IdempotencyRejection};
+use crate::error::SentinelError;
+use crate::http::sf::{self, Bare};
+use crate::keys::cipher;
+use crate::models::IdempotencyKey;
+use crate::support::clock;
+
+/// The shortest TTL of a callback key.
+pub const MIN_TTL: i64 = 60;
+/// The longest TTL of a callback key (30 days).
+pub const MAX_TTL: i64 = 2_592_000;
+/// The longest lease of a callback key.
+pub const MAX_LEASE: i64 = 86_400;
+const PROCESSING: &str = "processing";
+const COMPLETED: &str = "completed";
+const STORE: &str = "database";
+
+fn rejection(rejection: IdempotencyRejection) -> SentinelError {
+    SentinelError::Idempotency {
+        rejection,
+        retry_after: None,
+    }
+}
+
+/// Parses an `Idempotency-Key` value: an RFC 9651 string, or (when accepted) a bare token of
+/// visible ASCII, within the configured length.
+///
+/// # Errors
+///
+/// [`IdempotencyRejection::Invalid`].
+pub fn parse_key(config: &IdempotencyConfig, value: &str) -> Result<String, SentinelError> {
+    let value = value.trim_matches(' ');
+    let key = match sf::parse_item(value) {
+        Ok(item) => match item.value {
+            Bare::String(key) => Some(key),
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    let key = key.or_else(|| {
+        (config.accept_unquoted
+            && !value.is_empty()
+            && value.bytes().all(|byte| (0x21..=0x7E).contains(&byte))
+            && !value.starts_with('"'))
+        .then(|| value.to_owned())
+    });
+    match key {
+        Some(key) if key.len() >= config.min_length && key.len() <= config.max_length => Ok(key),
+        _ => Err(rejection(IdempotencyRejection::Invalid)),
+    }
+}
+
+fn digest_of(parts: &Jv) -> String {
+    base64url::encode(Digest::new(HashAlgorithm::Sha256).raw(encode(parts).unwrap_or_default().as_bytes()))
+}
+
+fn bytes_digest(bytes: &[u8]) -> String {
+    base64url::encode(Digest::new(HashAlgorithm::Sha256).raw(bytes))
+}
+
+/// The stored digest of a key: `sentinel.idem/1` over scope, route and key.
+pub fn key_digest(scope: &str, route: &str, key: &[u8]) -> String {
+    digest_of(&Jv::List(vec![
+        Jv::str("sentinel.idem/1"),
+        binary_safe(Some(scope.as_bytes())),
+        binary_safe(Some(route.as_bytes())),
+        binary_safe(Some(key)),
+    ]))
+}
+
+/// The fingerprint of a request: method, path, query, content type and the body's digest.
+pub fn request_fingerprint(method: &str, path: &str, query: &str, content_type: &str, body: &[u8]) -> String {
+    let path = if path.is_empty() { "/" } else { path };
+    digest_of(&Jv::List(vec![
+        Jv::str("sentinel.idem-fp/1"),
+        binary_safe(Some(method.to_ascii_uppercase().as_bytes())),
+        binary_safe(Some(path.as_bytes())),
+        binary_safe(Some(query.as_bytes())),
+        binary_safe(Some(content_type.as_bytes())),
+        Jv::Str(bytes_digest(body)),
+    ]))
+}
+
+/// The fingerprint of a callback run (`run()`).
+pub fn call_fingerprint(fingerprint: Option<&str>) -> String {
+    digest_of(&Jv::List(vec![
+        Jv::str("sentinel.idem-fp/1"),
+        Jv::str("call"),
+        binary_safe(Some(fingerprint.unwrap_or_default().as_bytes())),
+    ]))
+}
+
+/// A stored response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseSnapshot {
+    /// The status.
+    pub status: u16,
+    /// Replayed headers, names lowercase, in order.
+    pub headers: Vec<(String, Vec<Vec<u8>>)>,
+    /// The body.
+    pub body: Vec<u8>,
+    /// Whether it can be replayed.
+    pub replayable: bool,
+}
+
+fn json_string(value: &str) -> String {
+    // PHP's json_encode with unescaped slashes and Unicode, but escaped U+2028/U+2029.
+    let mut out = encode(&Jv::str(value)).unwrap_or_default();
+    if out.contains(['\u{2028}', '\u{2029}']) {
+        out = out.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+    }
+    out
+}
+
+impl ResponseSnapshot {
+    /// A snapshot of a response; one larger than `max_bytes` isn't replayable.
+    pub fn of(status: u16, headers: &http::HeaderMap, body: &[u8], replayed: &[String], max_bytes: usize) -> Self {
+        if body.len() > max_bytes {
+            return Self::unreplayable(status);
+        }
+        let mut kept: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
+        for (name, value) in headers {
+            let name = name.as_str().to_ascii_lowercase();
+            if name == "set-cookie" || !replayed.contains(&name) {
+                continue;
+            }
+            match kept.iter_mut().find(|(kept, _)| *kept == name) {
+                Some((_, values)) => values.push(value.as_bytes().to_vec()),
+                None => kept.push((name, vec![value.as_bytes().to_vec()])),
+            }
+        }
+        Self {
+            status,
+            headers: kept,
+            body: body.to_vec(),
+            replayable: true,
+        }
+    }
+
+    /// A snapshot of a callback's JSON result.
+    ///
+    /// # Errors
+    ///
+    /// A value that doesn't serialize.
+    pub fn for_value<T: Serialize>(value: &T) -> Result<Self, SentinelError> {
+        Ok(Self {
+            status: 200,
+            headers: Vec::new(),
+            body: serde_json::to_vec(value)?,
+            replayable: true,
+        })
+    }
+
+    /// A completed but unreplayable result.
+    pub const fn unreplayable(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+            replayable: false,
+        }
+    }
+
+    /// The stored JSON (`{"v":1,…}`), byte for byte PHP's.
+    pub fn to_json(&self) -> String {
+        let body_utf8 = std::str::from_utf8(&self.body).ok();
+        let text_headers = self
+            .headers
+            .iter()
+            .all(|(_, values)| values.iter().all(|value| std::str::from_utf8(value).is_ok()));
+        let headers = if self.headers.is_empty() {
+            "[]".to_owned()
+        } else {
+            let members: Vec<String> = self
+                .headers
+                .iter()
+                .map(|(name, values)| {
+                    let values: Vec<String> = values
+                        .iter()
+                        .map(|value| {
+                            if text_headers {
+                                json_string(&String::from_utf8_lossy(value))
+                            } else {
+                                json_string(&base64::encode(value))
+                            }
+                        })
+                        .collect();
+                    format!("{}:[{}]", json_string(name), values.join(","))
+                })
+                .collect();
+            format!("{{{}}}", members.join(","))
+        };
+        let body = body_utf8.map_or_else(|| json_string(&base64::encode(&self.body)), json_string);
+        format!(
+            "{{\"v\":1,\"status\":{},\"headers\":{headers},\"header_encoding\":\"{}\",\"encoding\":\"{}\",\"body\":{body}}}",
+            self.status,
+            if text_headers { "utf8" } else { "base64" },
+            if body_utf8.is_some() { "utf8" } else { "base64" },
+        )
+    }
+
+    /// Reads the stored JSON.
+    ///
+    /// # Errors
+    ///
+    /// A malformed record.
+    pub fn from_json(json: &str) -> Result<Self, SentinelError> {
+        let corrupt =
+            |problem: &str| SentinelError::CorruptRecord(format!("An idempotency record is unusable: {problem}."));
+        let data: serde_json::Value =
+            serde_json::from_str(json).map_err(|_| corrupt("the stored response is not JSON"))?;
+        let malformed = || corrupt("the stored response is malformed");
+        let (Some(1), Some(status), Some(body)) = (
+            data.get("v").and_then(serde_json::Value::as_i64),
+            data.get("status").and_then(serde_json::Value::as_u64),
+            data.get("body").and_then(serde_json::Value::as_str),
+        ) else {
+            return Err(malformed());
+        };
+        let base64_headers = data.get("header_encoding").and_then(serde_json::Value::as_str) == Some("base64");
+        let mut headers = Vec::new();
+        match data.get("headers") {
+            Some(serde_json::Value::Object(members)) => {
+                for (name, values) in members {
+                    let serde_json::Value::Array(values) = values else {
+                        return Err(malformed());
+                    };
+                    let mut decoded = Vec::new();
+                    for value in values.iter().filter_map(serde_json::Value::as_str) {
+                        decoded.push(if base64_headers {
+                            base64::decode(value).map_err(|_| malformed())?
+                        } else {
+                            value.as_bytes().to_vec()
+                        });
+                    }
+                    headers.push((name.clone(), decoded));
+                }
+            }
+            Some(serde_json::Value::Array(items)) if items.is_empty() => {}
+            _ => return Err(malformed()),
+        }
+        let body = if data.get("encoding").and_then(serde_json::Value::as_str) == Some("base64") {
+            base64::decode(body).map_err(|_| malformed())?
+        } else {
+            body.as_bytes().to_vec()
+        };
+        Ok(Self {
+            status: u16::try_from(status).map_err(|_| malformed())?,
+            headers,
+            body,
+            replayable: true,
+        })
+    }
+
+    /// The replayed response, marked with `replay_header: true`.
+    pub fn to_response(&self, replay_header: &str) -> http::Response<Bytes> {
+        let mut response = http::Response::new(Bytes::from(self.body.clone()));
+        *response.status_mut() = http::StatusCode::from_u16(self.status).unwrap_or(http::StatusCode::OK);
+        for (name, values) in &self.headers {
+            if let Ok(name) = http::HeaderName::from_bytes(name.as_bytes()) {
+                for value in values {
+                    if let Ok(value) = http::HeaderValue::from_bytes(value) {
+                        response.headers_mut().append(name.clone(), value);
+                    }
+                }
+            }
+        }
+        if let (Ok(name), Ok(value)) = (
+            http::HeaderName::from_bytes(replay_header.to_ascii_lowercase().as_bytes()),
+            http::HeaderValue::from_str("true"),
+        ) {
+            response.headers_mut().insert(name, value);
+        }
+        response
+    }
+}
+
+/// One idempotent request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotentRequest {
+    /// The key digest.
+    pub key_digest: String,
+    /// The scope.
+    pub scope: String,
+    /// The request fingerprint.
+    pub fingerprint: String,
+    /// Seconds the key lives.
+    pub ttl: i64,
+    /// The claim token, once owned.
+    pub owner_token: Option<String>,
+    /// Seconds the claim holds (the configured lock otherwise).
+    pub lease: Option<i64>,
+}
+
+impl IdempotentRequest {
+    fn identity(&self) -> String {
+        encode(&Jv::Object(vec![
+            ("key".to_owned(), Jv::str(&self.key_digest)),
+            ("scope".to_owned(), Jv::str(&self.scope)),
+            ("store".to_owned(), Jv::str(STORE)),
+            ("v".to_owned(), Jv::str("sentinel.idempotent-response/1")),
+        ]))
+        .unwrap_or_default()
+    }
+}
+
+/// Seals a snapshot for storage (encrypted unless `encrypt` is off).
+///
+/// # Errors
+///
+/// No `APP_KEY`.
+pub fn seal(snapshot: &ResponseSnapshot, request: &IdempotentRequest, encrypt: bool) -> Result<String, SentinelError> {
+    let json = snapshot.to_json();
+    if encrypt {
+        cipher::encrypt(
+            cipher::IDEMPOTENT_RESPONSE,
+            json.as_bytes(),
+            request.identity().as_bytes(),
+        )
+    } else {
+        Ok(json)
+    }
+}
+
+/// Opens a stored snapshot; `None` when it can't be (another key, tampering, a plain record while
+/// encryption is on).
+pub fn open(payload: &str, request: &IdempotentRequest, encrypt: bool) -> Option<ResponseSnapshot> {
+    if payload.starts_with('{') {
+        return if encrypt {
+            None
+        } else {
+            ResponseSnapshot::from_json(payload).ok()
+        };
+    }
+    let plaintext = cipher::decrypt(cipher::IDEMPOTENT_RESPONSE, payload, request.identity().as_bytes())
+        .ok()
+        .flatten()?;
+    ResponseSnapshot::from_json(std::str::from_utf8(&plaintext).ok()?).ok()
+}
+
+/// What `begin` decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyDecision {
+    /// The outcome.
+    pub outcome: IdempotencyOutcome,
+    /// The stored response, for a replay.
+    pub replay: Option<ResponseSnapshot>,
+    /// The claim token, when the caller may proceed.
+    pub owner_token: Option<String>,
+    /// Seconds to wait, when in progress.
+    pub retry_after: Option<u64>,
+    /// When the key was first seen.
+    pub first_seen_at: Option<Timestamp>,
+}
+
+impl IdempotencyDecision {
+    const fn of(outcome: IdempotencyOutcome) -> Self {
+        Self {
+            outcome,
+            replay: None,
+            owner_token: None,
+            retry_after: None,
+            first_seen_at: None,
+        }
+    }
+
+    /// The rejection this decision answers with, if it isn't proceed or replay.
+    pub fn rejection(&self) -> Option<SentinelError> {
+        let rejection = match self.outcome {
+            IdempotencyOutcome::Proceed if self.owner_token.is_some() => return None,
+            IdempotencyOutcome::Replay if self.replay.is_some() => return None,
+            IdempotencyOutcome::Reused => IdempotencyRejection::Reused,
+            IdempotencyOutcome::InProgress => {
+                return Some(SentinelError::Idempotency {
+                    rejection: IdempotencyRejection::InProgress,
+                    retry_after: Some(self.retry_after.unwrap_or(1)),
+                });
+            }
+            _ => IdempotencyRejection::Unavailable,
+        };
+        Some(rejection_error(rejection))
+    }
+}
+
+fn rejection_error(rejection: IdempotencyRejection) -> SentinelError {
+    SentinelError::Idempotency {
+        rejection,
+        retry_after: None,
+    }
+}
+
+fn plus(at: Timestamp, seconds: i64) -> Timestamp {
+    at.checked_add(SignedDuration::from_secs(seconds)).unwrap_or(at)
+}
+
+/// Claims a key (or decides replay, reuse, in progress, unavailable).
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn begin(config: &SentinelConfig, request: &IdempotentRequest) -> Result<IdempotencyDecision, SentinelError> {
+    let now = clock::now();
+    let token = random::token(43)?;
+    let lease = request.lease.unwrap_or(config.idempotency.lock_seconds);
+    for _ in 0..3 {
+        let inserted = db::table("sentinel_idempotency_keys")
+            .insert_or_ignore(values! {
+                key_digest: request.key_digest.as_str(),
+                scope: request.scope.as_str(),
+                fingerprint: request.fingerprint.as_str(),
+                status: PROCESSING,
+                owner_token: token.as_str(),
+                locked_until: plus(now, lease),
+                replayable: true,
+                expires_at: plus(now, request.ttl),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+        if inserted == 1 {
+            return Ok(IdempotencyDecision {
+                owner_token: Some(token),
+                first_seen_at: Some(now),
+                ..IdempotencyDecision::of(IdempotencyOutcome::Proceed)
+            });
+        }
+        let request = request.clone();
+        let token = token.clone();
+        let encrypt = config.idempotency.encrypt;
+        let decision = db::transaction(async move |_| decide(&request, now, &token, lease, encrypt).await).await?;
+        if let Some(decision) = decision {
+            return Ok(decision);
+        }
+    }
+    Ok(IdempotencyDecision {
+        retry_after: Some(1),
+        ..IdempotencyDecision::of(IdempotencyOutcome::InProgress)
+    })
+}
+
+async fn decide(
+    request: &IdempotentRequest,
+    now: Timestamp,
+    token: &str,
+    lease: i64,
+    encrypt: bool,
+) -> laravel::Result<Option<IdempotencyDecision>> {
+    let Some(row) = IdempotencyKey::query()
+        .filter(IdempotencyKey::key_digest.eq(request.key_digest.as_str()))
+        .lock_for_update()
+        .first()
+        .await?
+    else {
+        return Ok(None);
+    };
+    let completed = row.status == COMPLETED;
+    let created_at = row.created_at.unwrap_or(row.locked_until);
+    let expired = row.expires_at <= now && (completed || row.locked_until <= now);
+    let take_over = |expires_at: Timestamp, created_at: Timestamp| async move {
+        let swapped = IdempotencyKey::query()
+            .filter(IdempotencyKey::id.eq(row.id))
+            .filter(IdempotencyKey::owner_token.eq(row.owner_token.as_str()))
+            .update_values(values! {
+                scope: request.scope.as_str(),
+                fingerprint: request.fingerprint.as_str(),
+                status: PROCESSING,
+                owner_token: token,
+                locked_until: plus(now, lease),
+                response: Option::<String>::None,
+                response_status: Option::<i64>::None,
+                replayable: true,
+                completed_at: Option::<Timestamp>::None,
+                expires_at: expires_at,
+                created_at: created_at,
+                updated_at: now,
+            })
+            .await?;
+        Ok::<_, laravel::Error>(if swapped == 1 {
+            IdempotencyDecision {
+                owner_token: Some(token.to_owned()),
+                first_seen_at: Some(created_at),
+                ..IdempotencyDecision::of(IdempotencyOutcome::Proceed)
+            }
+        } else {
+            IdempotencyDecision {
+                retry_after: Some(1),
+                ..IdempotencyDecision::of(IdempotencyOutcome::InProgress)
+            }
+        })
+    };
+    if expired {
+        return take_over(plus(now, request.ttl), now).await.map(Some);
+    }
+    let seen = Some(created_at);
+    if !constant_time_equals(row.fingerprint.as_bytes(), request.fingerprint.as_bytes()) {
+        return Ok(Some(IdempotencyDecision {
+            first_seen_at: seen,
+            ..IdempotencyDecision::of(IdempotencyOutcome::Reused)
+        }));
+    }
+    if completed {
+        let snapshot = if row.replayable {
+            row.response
+                .as_deref()
+                .and_then(|payload| open(payload, request, encrypt))
+        } else {
+            None
+        };
+        return Ok(Some(match snapshot {
+            Some(snapshot) => IdempotencyDecision {
+                replay: Some(snapshot),
+                first_seen_at: seen,
+                ..IdempotencyDecision::of(IdempotencyOutcome::Replay)
+            },
+            None => IdempotencyDecision {
+                first_seen_at: seen,
+                ..IdempotencyDecision::of(IdempotencyOutcome::Unavailable)
+            },
+        }));
+    }
+    if row.locked_until > now {
+        let wait = row.locked_until.as_microsecond() - now.as_microsecond();
+        let seconds =
+            u64::try_from(wait.div_euclid(1_000_000) + i64::from(wait.rem_euclid(1_000_000) > 0)).unwrap_or(1);
+        return Ok(Some(IdempotencyDecision {
+            retry_after: Some(seconds.max(1)),
+            first_seen_at: seen,
+            ..IdempotencyDecision::of(IdempotencyOutcome::InProgress)
+        }));
+    }
+    take_over(row.expires_at, created_at).await.map(Some)
+}
+
+/// Stores the response of an owned request: `false` when the claim was lost.
+///
+/// # Errors
+///
+/// No `APP_KEY`, or a database failure.
+pub async fn complete(
+    config: &SentinelConfig,
+    request: &IdempotentRequest,
+    snapshot: &ResponseSnapshot,
+) -> Result<bool, SentinelError> {
+    let Some(token) = &request.owner_token else {
+        return Ok(false);
+    };
+    let now = clock::now();
+    let response = if snapshot.replayable {
+        Some(seal(snapshot, request, config.idempotency.encrypt)?)
+    } else {
+        None
+    };
+    let affected = IdempotencyKey::query()
+        .filter(IdempotencyKey::key_digest.eq(request.key_digest.as_str()))
+        .filter(IdempotencyKey::owner_token.eq(token.as_str()))
+        .filter(IdempotencyKey::status.eq(PROCESSING))
+        .update_values(values! {
+            status: COMPLETED,
+            response: response,
+            response_status: Some(i64::from(snapshot.status)),
+            replayable: snapshot.replayable,
+            completed_at: Some(now),
+            updated_at: now,
+        })
+        .await?;
+    if affected != 1 {
+        tracing::warn!(
+            scope = %request.scope,
+            "Sentinel: an idempotent request finished after losing its key to another request."
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Gives an owned key back (the handler failed): the next request may proceed.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn release(request: &IdempotentRequest) -> Result<(), SentinelError> {
+    if let Some(token) = &request.owner_token {
+        IdempotencyKey::query()
+            .filter(IdempotencyKey::key_digest.eq(request.key_digest.as_str()))
+            .filter(IdempotencyKey::owner_token.eq(token.as_str()))
+            .filter(IdempotencyKey::status.eq(PROCESSING))
+            .delete()
+            .await?;
+    }
+    Ok(())
+}
+
+/// Forgets a key digest; `true` when a row was deleted.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn forget(key_digest: &str) -> Result<bool, SentinelError> {
+    Ok(IdempotencyKey::query()
+        .filter(IdempotencyKey::key_digest.eq(key_digest))
+        .delete()
+        .await?
+        > 0)
+}
+
+fn expired(now: Timestamp) -> laravel::db::Condition {
+    IdempotencyKey::expires_at.le(now) & (IdempotencyKey::status.eq(COMPLETED) | IdempotencyKey::locked_until.le(now))
+}
+
+/// Deletes expired keys; returns how many.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn prune(now: Timestamp) -> Result<u64, SentinelError> {
+    Ok(IdempotencyKey::query().filter(expired(now)).delete().await?)
+}
+
+/// Counts expired keys.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn count_expired(now: Timestamp) -> Result<u64, SentinelError> {
+    Ok(IdempotencyKey::query().filter(expired(now)).count().await?)
+}
+
+/// The result of an idempotent callback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdempotentResult<T> {
+    /// The callback's value (replayed or fresh).
+    pub value: T,
+    /// Whether it was replayed.
+    pub replayed: bool,
+    /// When the key was first seen.
+    pub first_seen_at: Timestamp,
+}
+
+/// An idempotent callback's key and options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotentCall {
+    /// The caller's key.
+    pub key: String,
+    /// Whose key it is.
+    pub scope: String,
+    /// What the call is (a different fingerprint with the same key is a reuse).
+    pub fingerprint: Option<String>,
+    /// Seconds the key lives (60..=2592000).
+    pub ttl: Option<i64>,
+    /// Seconds the claim holds (1..=86400).
+    pub lease: Option<i64>,
+}
+
+impl IdempotentCall {
+    /// A call keyed by `key` in `scope`.
+    pub fn new(key: impl Into<String>, scope: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            scope: scope.into(),
+            fingerprint: None,
+            ttl: None,
+            lease: None,
+        }
+    }
+
+    /// Fingerprints what the call does.
+    #[must_use]
+    pub fn fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.fingerprint = Some(fingerprint.into());
+        self
+    }
+
+    /// Keeps the key for `seconds`.
+    #[must_use]
+    pub const fn ttl(mut self, seconds: i64) -> Self {
+        self.ttl = Some(seconds);
+        self
+    }
+
+    /// Holds the claim for `seconds`.
+    #[must_use]
+    pub const fn lease(mut self, seconds: i64) -> Self {
+        self.lease = Some(seconds);
+        self
+    }
+
+    fn check(&self) -> Result<(), SentinelError> {
+        let bad = self.key.is_empty()
+            || self.key.len() > 255
+            || self.scope.is_empty()
+            || self.scope.len() > 255
+            || self.ttl.is_some_and(|ttl| !(MIN_TTL..=MAX_TTL).contains(&ttl))
+            || self.lease.is_some_and(|lease| !(1..=MAX_LEASE).contains(&lease));
+        if bad {
+            Err(rejection(IdempotencyRejection::Invalid))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Runs `callback` at most once per key: a repeat replays the stored value.
+///
+/// # Errors
+///
+/// An invalid call, a reused or busy key, an unreplayable result, or the callback's own error.
+pub async fn run<T, F>(
+    config: &SentinelConfig,
+    call: &IdempotentCall,
+    callback: F,
+) -> Result<IdempotentResult<T>, SentinelError>
+where
+    T: Serialize + DeserializeOwned,
+    F: AsyncFnOnce() -> Result<T, SentinelError>,
+{
+    call.check()?;
+    let request = IdempotentRequest {
+        key_digest: key_digest(&call.scope, "run", call.key.as_bytes()),
+        scope: call.scope.clone(),
+        fingerprint: call_fingerprint(call.fingerprint.as_deref()),
+        ttl: call.ttl.unwrap_or(config.idempotency.ttl),
+        owner_token: None,
+        lease: call.lease,
+    };
+    let decision = begin(config, &request).await?;
+    let first_seen_at = decision.first_seen_at.unwrap_or_else(clock::now);
+    if let (IdempotencyOutcome::Replay, Some(replay)) = (decision.outcome, &decision.replay) {
+        let value = serde_json::from_slice(&replay.body).map_err(|_| {
+            SentinelError::CorruptRecord("An idempotency record is unusable: the stored result is not JSON.".to_owned())
+        })?;
+        return Ok(IdempotentResult {
+            value,
+            replayed: true,
+            first_seen_at,
+        });
+    }
+    if let Some(error) = decision.rejection() {
+        return Err(error);
+    }
+    let owned = IdempotentRequest {
+        owner_token: decision.owner_token,
+        ..request
+    };
+    let value = match callback().await {
+        Ok(value) => value,
+        Err(error) => {
+            release(&owned).await?;
+            return Err(error);
+        }
+    };
+    let snapshot = match ResponseSnapshot::for_value(&value) {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            complete(config, &owned, &ResponseSnapshot::unreplayable(200)).await?;
+            return Err(SentinelError::CorruptRecord(
+                "An idempotent result must be JSON-encodable to be replayed; the callback ran and its key is now completed without a replayable result.".to_owned(),
+            ));
+        }
+    };
+    if let Err(error) = complete(config, &owned, &snapshot).await {
+        let _ = complete(config, &owned, &ResponseSnapshot::unreplayable(200)).await;
+        return Err(error);
+    }
+    Ok(IdempotentResult {
+        value,
+        replayed: false,
+        first_seen_at,
+    })
+}

@@ -1,0 +1,28 @@
+//! Key rings with the `database` driver: one row per key, its material sealed in an AES-256-GCM
+//! envelope bound to the row's identity (`sentinel.key/2`).
+
+use laravel::db::AnyTransaction;
+
+pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("sentinel_keys", |table| {
+            table.id();
+            table.string("ring").length(64);
+            table.string("kid").length(64);
+            table.string("algorithm").length(32);
+            table.string("status").length(16);
+            table.text("envelope");
+            table.timestamp("activates_at").precision(6);
+            table.timestamp("signs_until").precision(6).nullable();
+            table.timestamp("verifies_until").precision(6).nullable();
+            table.timestamp("revoked_at").precision(6).nullable();
+            table.text("revocation_reason").nullable();
+            table.string("label").length(191).nullable();
+            table.nullable_morphs("owner");
+            table.timestamp("created_at").precision(6).nullable();
+            table.timestamp("updated_at").precision(6).nullable();
+            table.unique(["ring", "kid"]).name("sentinel_keys_ring_kid_unique");
+            table.index(["ring", "status", "activates_at"]).name("sentinel_keys_signing_idx");
+        })
+        .await
+}
