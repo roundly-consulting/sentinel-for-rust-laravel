@@ -1,0 +1,117 @@
+name: run-tests
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Cargo features the test run enables. A database crate needs a driver for standalone tests.
+  FEATURES: ""
+
+jobs:
+  test:
+    name: Rust ${{ matrix.rust }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        rust: ["1.99", stable]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          path: ${{ github.event.repository.name }}
+          persist-credentials: false
+
+      - name: Checkout unpublished roundly crates
+        env:
+          PRIVATE_REPOS_TOKEN: ${{ secrets.PRIVATE_REPOS_TOKEN }}
+          SECRETS: ${{ toJSON(secrets) }}
+        # Only the DEPLOY_KEY_* entries reach the script; the rest of the secrets go first.
+        run: |
+          DEPLOY_KEYS="$(jq -c 'with_entries(select(.key | startswith("DEPLOY_KEY_")))' <<<"$SECRETS")"
+          unset SECRETS
+          export DEPLOY_KEYS
+          bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ github.event.repository.name }}
+
+      - name: Execute tests
+        working-directory: ${{ github.event.repository.name }}
+        run: cargo test --workspace --features "$FEATURES"
+
+  coverage:
+    name: Coverage (90 % lines)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          path: ${{ github.event.repository.name }}
+          persist-credentials: false
+
+      - name: Checkout unpublished roundly crates
+        env:
+          PRIVATE_REPOS_TOKEN: ${{ secrets.PRIVATE_REPOS_TOKEN }}
+          SECRETS: ${{ toJSON(secrets) }}
+        # Only the DEPLOY_KEY_* entries reach the script; the rest of the secrets go first.
+        run: |
+          DEPLOY_KEYS="$(jq -c 'with_entries(select(.key | startswith("DEPLOY_KEY_")))' <<<"$SECRETS")"
+          unset SECRETS
+          export DEPLOY_KEYS
+          bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ github.event.repository.name }}
+
+      - name: Measure coverage
+        working-directory: ${{ github.event.repository.name }}
+        run: cargo llvm-cov --workspace --features "$FEATURES" --fail-under-lines 90
+
+  # Real-engine legs: uncomment when the crate ships migrations.
+  # test-pgsql:
+  #   name: PostgreSQL
+  #   runs-on: ubuntu-latest
+  #   services:
+  #     postgres:
+  #       image: postgres:16
+  #       env: { POSTGRES_DB: testing, POSTGRES_USER: testing, POSTGRES_PASSWORD: secret }
+  #       ports: ["5432:5432"]
+  #       options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+  #   steps:
+  #     - uses: actions/checkout@v7
+  #       with: { path: "${{ github.event.repository.name }}", persist-credentials: false }
+  #     - env: { PRIVATE_REPOS_TOKEN: "${{ secrets.PRIVATE_REPOS_TOKEN }}", SECRETS: "${{ toJSON(secrets) }}" }
+  #       run: |
+  #         DEPLOY_KEYS="$(jq -c 'with_entries(select(.key | startswith("DEPLOY_KEY_")))' <<<"$SECRETS")"
+  #         unset SECRETS
+  #         export DEPLOY_KEYS
+  #         bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
+  #     - uses: dtolnay/rust-toolchain@stable
+  #     - uses: Swatinem/rust-cache@v2
+  #       with: { workspaces: "${{ github.event.repository.name }}" }
+  #     - working-directory: ${{ github.event.repository.name }}
+  #       env: { DB_CONNECTION: pgsql, DATABASE_URL: "postgres://testing:secret@127.0.0.1:5432/testing" }
+  #       run: cargo test --workspace --features postgres
