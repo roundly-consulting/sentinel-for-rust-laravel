@@ -244,7 +244,7 @@ async fn rust_signed_requests_verify_with_their_nonce_once() {
             .body(Bytes::from_static(b"{\"event\":\"paid\"}"))
             .unwrap();
         let signed = signatures::sign(&stores, unsigned, "partner", &SigningOptions::new()).await?;
-        let stored = serde_json::json!({
+        let wire = serde_json::json!({
             "method": "POST",
             "url": "https://api.example.com/events?b=2&a=1",
             "headers": header_pairs(&signed).into_iter().map(|(name, value)| vec![name, value]).collect::<Vec<_>>(),
@@ -252,7 +252,7 @@ async fn rust_signed_requests_verify_with_their_nonce_once() {
         });
         let profile = stores.config().profile(None)?.clone();
         let now = sentinel_for_rust_laravel::support::clock::seconds(sentinel_for_rust_laravel::support::clock::now());
-        let message = incoming(&stored);
+        let message = incoming(&wire);
         let verified = signatures::verify(&stores, &message, &profile, now).await?;
         assert_eq!(verified.key_id, "partner");
         assert_eq!(verified.nonce.as_ref().map(String::len), Some(32));
