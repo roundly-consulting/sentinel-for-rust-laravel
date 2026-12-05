@@ -91,11 +91,81 @@ pub fn encode(value: &Jv) -> Result<String, CanonicalError> {
 ///
 /// Text that isn't JSON, or a document [`encode`] refuses.
 pub fn canonicalize(json: &str) -> Result<String, CanonicalError> {
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|_| CanonicalError::InvalidJson)?;
-    if depth(&value) > MAX_DEPTH {
+    // PHP decodes with JSON_BIGINT_AS_STRING: an integer literal beyond PHP's int range is a string.
+    let json = quote_big_integers(json);
+    let value: serde_json::Value = serde_json::from_str(&json).map_err(|error| {
+        // PHP decodes an out-of-range number as INF, which the encoder then refuses.
+        if error.to_string().starts_with("number out of range") {
+            CanonicalError::NotRepresentable
+        } else {
+            CanonicalError::InvalidJson
+        }
+    })?;
+    // PHP's `json_decode` depth counts the innermost value too: 64 nested arrays exceed it.
+    if depth(&value) >= MAX_DEPTH {
         return Err(CanonicalError::InvalidJson);
     }
     encode(&Jv::from_json(&value))
+}
+
+/// Quotes every integer literal outside PHP's `int` range (outside strings), leaving the rest as
+/// written; malformed text is left to the parser.
+fn quote_big_integers(json: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = json.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0;
+    let mut index = 0;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            match byte {
+                b'\\' => index += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'-' || byte.is_ascii_digit() {
+            let start = index;
+            let mut end = index + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_digit() || matches!(bytes[end], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                end += 1;
+            }
+            let token = &json[start..end];
+            let integer = token
+                .bytes()
+                .enumerate()
+                .all(|(at, digit)| digit.is_ascii_digit() || (at == 0 && digit == b'-'))
+                && token.bytes().any(|digit| digit.is_ascii_digit());
+            if integer && token.parse::<i64>().is_err() {
+                let text = out.get_or_insert_with(|| String::with_capacity(json.len() + 8));
+                text.push_str(&json[copied..start]);
+                text.push('"');
+                text.push_str(token);
+                text.push('"');
+                copied = end;
+            }
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    match out {
+        Some(mut text) => {
+            text.push_str(&json[copied..]);
+            std::borrow::Cow::Owned(text)
+        }
+        None => std::borrow::Cow::Borrowed(json),
+    }
 }
 
 fn depth(value: &serde_json::Value) -> usize {
@@ -184,9 +254,49 @@ fn digits(value: f64) -> Result<(bool, String, i32), CanonicalError> {
     let (mantissa, power) = formatted.split_once('e').unwrap_or((formatted.as_str(), "0"));
     let power: i32 = power.parse().unwrap_or(0);
     let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = tie_to_even(value.abs(), digits, power);
     let digits = digits.trim_end_matches('0');
     let digits = if digits.is_empty() { "0" } else { digits };
     Ok((negative, digits.to_owned(), power + 1))
+}
+
+/// ECMAScript picks the even digit when two shortest candidates are equally near (an exact tie);
+/// Rust's shortest formatting rounds such a tie up. `digits` × 10^(power+1-len) is Rust's choice.
+fn tie_to_even(value: f64, digits: String, power: i32) -> String {
+    let k = digits.len();
+    if digits.bytes().last().is_none_or(|last| (last - b'0') % 2 != 1) {
+        return digits;
+    }
+    // Every double has a finite decimal expansion of at most 767 significant digits.
+    let exact = format!("{value:.800e}");
+    let Some((mantissa, exponent)) = exact.split_once('e') else {
+        return digits;
+    };
+    if exponent.parse::<i32>().ok() != Some(power) {
+        return digits;
+    }
+    let exact: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let (Some(head), Some(rest)) = (exact.get(..k), exact.get(k..)) else {
+        return digits;
+    };
+    let tie = rest.starts_with('5') && rest.bytes().skip(1).all(|digit| digit == b'0');
+    if !tie {
+        return digits;
+    }
+    let alternative = if head == digits {
+        increment(head)
+    } else {
+        head.to_owned()
+    };
+    let even = alternative.len() == k
+        && alternative
+            .bytes()
+            .last()
+            .is_some_and(|last| (last - b'0').is_multiple_of(2));
+    let round_trips = format!("{}.{}e{power}", &alternative[..1], &alternative[1..])
+        .parse::<f64>()
+        .is_ok_and(|parsed| parsed.to_bits() == value.to_bits());
+    if even && round_trips { alternative } else { digits }
 }
 
 /// ECMAScript's `Number.prototype.toString` (RFC 8785 §3.2.2.3).
@@ -521,7 +631,7 @@ fn decimal(raw: &Raw, scale: u8) -> Result<String, CanonicalError> {
     let scale = usize::from(scale);
     let mut fraction = fraction.to_owned();
     if fraction.len() > scale {
-        if fraction[scale..].trim_matches('0') != "" {
+        if !fraction[scale..].trim_matches('0').is_empty() {
             return Err(CanonicalError::NotRepresentable);
         }
         fraction.truncate(scale);
