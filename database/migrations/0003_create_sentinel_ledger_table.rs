@@ -1,4 +1,4 @@
-//! The append-only ledger: one MACed entry per seal event, claimed by a checkpoint later.
+//! The append-only ledger: one `MACed` entry per seal event, claimed by a checkpoint later.
 
 use laravel::db::AnyTransaction;
 

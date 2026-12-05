@@ -128,6 +128,7 @@ fn option_error(option: &'static str, expectation: &'static str) -> SentinelErro
 /// # Errors
 ///
 /// Invalid options, an unknown key, a key that can't sign or isn't allowed.
+#[allow(clippy::too_many_lines)] // one step-by-step port of PHP's `SignatureSigner::sign`
 pub async fn sign(
     stores: &KeyStores,
     mut request: http::Request<Bytes>,

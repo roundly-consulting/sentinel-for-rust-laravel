@@ -36,6 +36,23 @@ pub enum CanonicalError {
     UnsupportedType(String),
 }
 
+impl CanonicalError {
+    /// The machine-readable reason code (PHP's `CanonicalizationException::reason()`).
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::InvalidUtf8 => "invalid_utf8",
+            Self::InvalidJson => "invalid_json",
+            Self::NotRepresentable => "not_representable",
+            Self::NotInteger => "not_integer",
+            Self::NotBoolean => "not_boolean",
+            Self::InvalidDatetime => "invalid_datetime",
+            Self::InvalidDate => "invalid_date",
+            Self::FloatRequiresDeclaration => "float_requires_declaration",
+            Self::UnsupportedType(_) => "unsupported_type",
+        }
+    }
+}
+
 /// Everything the crate can fail with.
 #[derive(Debug, Clone, thiserror::Error, laravel::errors::Status)]
 #[non_exhaustive]
@@ -194,6 +211,10 @@ pub enum SentinelError {
     #[error("Another checkpoint run raced this one on connection [{0}]; retry.")]
     #[status(409)]
     CheckpointConflict(String),
+    /// An acknowledgement or unseal was refused (no reason, or the policy said no).
+    #[error("{0}")]
+    #[status(403)]
+    AcknowledgementDenied(String),
     /// A write refused because the row isn't intact.
     #[error("The sealed model [{kind}:{id}] is not intact ({status}); the write was refused.")]
     #[status(409)]

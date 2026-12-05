@@ -35,7 +35,7 @@ impl Problem {
     /// reason.
     pub fn signature(reason: SignatureRejection, debug: bool, accept_signature: Option<String>) -> Self {
         let mut problem = Self::new(401, if debug { reason.as_str() } else { "signature_rejected" });
-        problem.messages = "signature_rejected".to_owned();
+        "signature_rejected".clone_into(&mut problem.messages);
         if let Some(advertisement) = accept_signature {
             problem.headers.push(("Accept-Signature".to_owned(), advertisement));
         }

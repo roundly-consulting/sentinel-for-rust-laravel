@@ -111,6 +111,7 @@ fn ring_from_env(env: &Env, prefix: &str, driver: &str, algorithms: &[Algorithm]
     }
 }
 
+#[allow(clippy::unnecessary_wraps)] // the `from_env` hook's signature
 fn rings_from_env(env: &Env) -> Option<Rings> {
     let http = [
         Algorithm::HmacSha256,
@@ -138,6 +139,7 @@ impl Default for Rings {
 
 /// An inbound RFC 9421 profile (`sentinel.signatures.profiles.<name>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // the PHP twin's settings, one flag each
 pub struct SignatureProfile {
     /// The key ring key ids resolve in.
     pub ring: String,
@@ -247,6 +249,7 @@ impl Default for Outbound {
 
 /// Idempotency settings (`sentinel.idempotency`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // the PHP twin's settings, one flag each
 pub struct IdempotencyConfig {
     /// The request header.
     pub header: String,
@@ -448,6 +451,7 @@ pub struct SentinelConfig {
     pub schedule_prune: String,
 }
 
+#[allow(clippy::unnecessary_wraps)] // the `from_env` hook's signature
 fn idempotency_from_env(env: &Env) -> Option<IdempotencyConfig> {
     let mut config = IdempotencyConfig::default();
     if let Some(ttl) = env.get::<i64>("SENTINEL_IDEMPOTENCY_TTL") {

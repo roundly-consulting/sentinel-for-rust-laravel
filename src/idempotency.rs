@@ -698,7 +698,7 @@ impl IdempotentCall {
         self
     }
 
-    fn check(&self) -> Result<(), SentinelError> {
+    pub(crate) fn check(&self) -> Result<(), SentinelError> {
         let bad = self.key.is_empty()
             || self.key.len() > 255
             || self.scope.is_empty()
@@ -762,14 +762,11 @@ where
             return Err(error);
         }
     };
-    let snapshot = match ResponseSnapshot::for_value(&value) {
-        Ok(snapshot) => snapshot,
-        Err(_) => {
-            complete(config, &owned, &ResponseSnapshot::unreplayable(200)).await?;
-            return Err(SentinelError::CorruptRecord(
-                "An idempotent result must be JSON-encodable to be replayed; the callback ran and its key is now completed without a replayable result.".to_owned(),
-            ));
-        }
+    let Ok(snapshot) = ResponseSnapshot::for_value(&value) else {
+        complete(config, &owned, &ResponseSnapshot::unreplayable(200)).await?;
+        return Err(SentinelError::CorruptRecord(
+            "An idempotent result must be JSON-encodable to be replayed; the callback ran and its key is now completed without a replayable result.".to_owned(),
+        ));
     };
     if let Err(error) = complete(config, &owned, &snapshot).await {
         let _ = complete(config, &owned, &ResponseSnapshot::unreplayable(200)).await;

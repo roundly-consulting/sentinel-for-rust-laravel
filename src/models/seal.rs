@@ -32,9 +32,9 @@ pub struct Seal {
     /// The MAC over the attributes alone (seals with computed fields).
     pub attributes_mac: Option<String>,
     /// The manifest (JSON `{name: tag}`).
-    pub manifest: String,
+    pub manifest: serde_json::Value,
     /// The per-field tags (JSON `{name: tag}`).
-    pub field_tags: Option<String>,
+    pub field_tags: Option<serde_json::Value>,
     /// The event that wrote it.
     pub event: SealEvent,
     /// Who sealed it (morph type).
@@ -69,7 +69,7 @@ impl SealFactory {
             algorithm: "hmac-sha256",
             version: 1_i64,
             mac: fake.alphanumeric(43),
-            manifest: "{}",
+            manifest: serde_json::json!([]),
             event: SealEvent::Sealed,
             sealed_at: clock::now(),
         })

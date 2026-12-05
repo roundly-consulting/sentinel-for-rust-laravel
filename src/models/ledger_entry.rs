@@ -30,7 +30,7 @@ pub struct LedgerEntry {
     /// The previous seal's digest.
     pub previous_digest: Option<String>,
     /// The changed field names (JSON list).
-    pub changed: Option<String>,
+    pub changed: Option<serde_json::Value>,
     /// The verdict before the write.
     pub previous_status: Option<VerificationStatus>,
     /// The actor's morph type.

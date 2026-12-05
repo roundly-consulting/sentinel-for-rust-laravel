@@ -1,6 +1,7 @@
 //! Key stores: `config` (env), `database` (sealed envelopes) and `chain` (both, in order), with the
 //! revocation list applied on top (PHP's `KeyStoreManager` and its stores).
 
+use laravel::db::values;
 use laravel::time::Timestamp;
 use serde::Serialize;
 
@@ -44,6 +45,24 @@ pub struct KeyInfo {
 }
 
 impl KeyInfo {
+    pub(crate) fn config(ring: &str, key_id: &str, algorithm: Algorithm, status: KeyStatus, has_private: bool) -> Self {
+        Self {
+            ring: ring.to_owned(),
+            key_id: key_id.to_owned(),
+            algorithm,
+            status,
+            driver: "config".to_owned(),
+            has_private,
+            activates_at: None,
+            signs_until: None,
+            verifies_until: None,
+            revoked_at: None,
+            label: None,
+            owner_type: None,
+            owner_id: None,
+        }
+    }
+
     pub(crate) fn of(key: &SealingKey) -> Self {
         Self {
             ring: key.ring.clone(),
@@ -265,32 +284,16 @@ impl KeyStores {
 
     /// Opens a key row: `None` (and a [`KeyIntegrityViolated`] event) when it fails its check.
     pub(crate) async fn open(&self, row: &Key) -> Option<SealingKey> {
-        match self.open_row(row) {
-            Ok(key) => Some(key),
-            Err(_) => {
-                KeyIntegrityViolated::dispatch_for(&row.ring, &row.kid).await;
-                None
-            }
+        if let Ok(key) = self.open_row(row) {
+            Some(key)
+        } else {
+            KeyIntegrityViolated::dispatch_for(&row.ring, &row.kid).await;
+            None
         }
     }
 
     fn open_row(&self, row: &Key) -> Result<SealingKey, SentinelError> {
-        let owner = row
-            .owner_type
-            .as_ref()
-            .map(|kind| format!("{kind}:{}", row.owner_id.map_or_else(String::new, |id| id.to_string())));
-        let identity = EnvelopeIdentity {
-            ring: &row.ring,
-            key_id: &row.kid,
-            algorithm: &row.algorithm,
-            status: row.status.as_str(),
-            activates_at: row.activates_at,
-            signs_until: row.signs_until,
-            verifies_until: row.verifies_until,
-            revoked_at: row.revoked_at,
-            owner,
-            label: row.label.as_deref(),
-        };
+        let identity = identity_of(row);
         let (data, _) = envelope::open(&identity, &row.envelope, self.config.require_bound_label.0)?;
         Self::key_from(&self.config, &data)
     }
@@ -374,5 +377,241 @@ impl KeyStores {
             }
         }
         Ok(keys)
+    }
+
+    fn writable_or_fail(&self, ring: &str) -> Result<(), SentinelError> {
+        self.config.ring(ring)?;
+        if self.writable(ring) {
+            Ok(())
+        } else {
+            Err(SentinelError::ReadOnlyRing(ring.to_owned()))
+        }
+    }
+
+    /// Stores a new key of `ring` in the database, sealed in its envelope.
+    ///
+    /// # Errors
+    ///
+    /// A ring without a database store, a taken key id, or a database failure.
+    pub(crate) async fn insert(&self, data: EnvelopeData) -> Result<SealingKey, SentinelError> {
+        self.writable_or_fail(&data.ring)?;
+        let sealed = envelope::seal(&data)?;
+        let (owner_type, owner_id) = owner_columns(data.owner.as_deref())?;
+        let now = clock::now();
+        let inserted = laravel::db::table("sentinel_keys")
+            .insert(values! {
+                ring: data.ring.as_str(),
+                kid: data.key_id.as_str(),
+                algorithm: data.algorithm.as_str(),
+                status: data.status.as_str(),
+                envelope: sealed.as_str(),
+                activates_at: data.activates_at,
+                signs_until: data.signs_until,
+                verifies_until: data.verifies_until,
+                revoked_at: data.revoked_at,
+                label: data.label.as_deref(),
+                owner_type: owner_type.as_deref(),
+                owner_id: owner_id,
+                created_at: now,
+                updated_at: now,
+            })
+            .await;
+        match inserted {
+            Ok(_) => {}
+            Err(error) if laravel::db::is_unique_violation(&error) => {
+                return Err(SentinelError::KeyIdTaken {
+                    ring: data.ring.clone(),
+                    key_id: data.key_id.clone(),
+                });
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.database_find(&data.ring, &data.key_id)
+            .await?
+            .ok_or_else(|| SentinelError::KeyIntegrity {
+                ring: data.ring.clone(),
+                key_id: data.key_id.clone(),
+                field: "envelope".to_owned(),
+            })
+    }
+
+    /// Changes a stored key under a row lock: its envelope is opened, changed and sealed again.
+    ///
+    /// # Errors
+    ///
+    /// An unknown key, a failing integrity check, or a database failure.
+    pub(crate) async fn update(
+        &self,
+        ring: &str,
+        key_id: &str,
+        change: impl FnOnce(EnvelopeData) -> EnvelopeData + Send + 'static,
+        revocation_reason: Option<String>,
+    ) -> Result<SealingKey, SentinelError> {
+        self.writable_or_fail(ring)?;
+        let stores = self.clone();
+        let (ring_name, kid) = (ring.to_owned(), key_id.to_owned());
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<SentinelError>));
+        let kept = std::sync::Arc::clone(&slot);
+        let outcome = laravel::db::transaction(async move |_| {
+            let result = async {
+                let row = Key::query()
+                    .filter(Key::ring.eq(ring_name.as_str()))
+                    .filter(Key::kid.eq(kid.as_str()))
+                    .lock_for_update()
+                    .first()
+                    .await?
+                    .ok_or_else(|| SentinelError::UnknownKey {
+                        ring: ring_name.clone(),
+                        key_id: kid.clone(),
+                    })?;
+                let (data, _) = envelope::open(&identity_of(&row), &row.envelope, stores.config.require_bound_label.0)?;
+                let changed = change(data);
+                let sealed = envelope::seal(&changed)?;
+                let (owner_type, owner_id) = owner_columns(changed.owner.as_deref())?;
+                let update = Key::query().filter(Key::id.eq(row.id)).update_values(values! {
+                    status: changed.status.as_str(),
+                    envelope: sealed.as_str(),
+                    activates_at: changed.activates_at,
+                    signs_until: changed.signs_until,
+                    verifies_until: changed.verifies_until,
+                    revoked_at: changed.revoked_at,
+                    label: changed.label.as_deref(),
+                    owner_type: owner_type.as_deref(),
+                    owner_id: owner_id,
+                    updated_at: clock::now(),
+                });
+                update.await?;
+                if let Some(reason) = revocation_reason {
+                    Key::query()
+                        .filter(Key::id.eq(row.id))
+                        .update()
+                        .revocation_reason(Some(reason))
+                        .await?;
+                }
+                Ok::<(), SentinelError>(())
+            }
+            .await;
+            match result {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                    Err(laravel::Error::msg("sentinel: key update rolled back"))
+                }
+            }
+        })
+        .await;
+        if let Some(error) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            return Err(error);
+        }
+        outcome?;
+        self.database_find(ring, key_id)
+            .await?
+            .ok_or_else(|| SentinelError::KeyIntegrity {
+                ring: ring.to_owned(),
+                key_id: key_id.to_owned(),
+                field: "envelope".to_owned(),
+            })
+    }
+
+    /// Re-seals one stored key's envelope under the current `APP_KEY` (and `sentinel.key/2`).
+    ///
+    /// # Errors
+    ///
+    /// An unknown key or a database failure.
+    pub(crate) async fn reseal(&self, ring: &str, key_id: &str, dry_run: bool) -> Result<KeyReseal, SentinelError> {
+        let row = Key::query()
+            .filter(Key::ring.eq(ring))
+            .filter(Key::kid.eq(key_id))
+            .first()
+            .await?
+            .ok_or_else(|| SentinelError::UnknownKey {
+                ring: ring.to_owned(),
+                key_id: key_id.to_owned(),
+            })?;
+        let identity = identity_of(&row);
+        let opened = envelope::open(&identity, &row.envelope, false);
+        let outcome = match &opened {
+            Ok((_, version)) if *version == envelope::VERSION => ResealOutcome::Current,
+            Err(_) => ResealOutcome::Failed,
+            Ok(_) if self.config.require_bound_label.0 => ResealOutcome::Refused,
+            Ok(_) => ResealOutcome::Resealed,
+        };
+        if outcome == ResealOutcome::Failed {
+            KeyIntegrityViolated::dispatch_for(ring, key_id).await;
+        }
+        if outcome == ResealOutcome::Resealed
+            && !dry_run
+            && let Ok((data, _)) = opened
+        {
+            let sealed = envelope::seal(&data)?;
+            Key::query()
+                .filter(Key::id.eq(row.id))
+                .update()
+                .envelope(sealed)
+                .await?;
+        }
+        Ok(KeyReseal {
+            ring: ring.to_owned(),
+            key_id: key_id.to_owned(),
+            outcome,
+            label: row.label.clone(),
+        })
+    }
+}
+
+/// What re-sealing one key did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResealOutcome {
+    /// Already `sentinel.key/2` under the current key.
+    Current,
+    /// Re-sealed (or would be, in a dry run).
+    Resealed,
+    /// Bound labels are required and the envelope is `/1`: left alone.
+    Refused,
+    /// The envelope doesn't open: an integrity failure.
+    Failed,
+}
+
+/// One key's re-seal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyReseal {
+    /// The ring.
+    pub ring: String,
+    /// The key id.
+    pub key_id: String,
+    /// What happened.
+    pub outcome: ResealOutcome,
+    /// The key's label.
+    pub label: Option<String>,
+}
+
+pub(crate) fn identity_of(row: &Key) -> EnvelopeIdentity<'_> {
+    EnvelopeIdentity {
+        ring: &row.ring,
+        key_id: &row.kid,
+        algorithm: &row.algorithm,
+        status: row.status.as_str(),
+        activates_at: row.activates_at,
+        signs_until: row.signs_until,
+        verifies_until: row.verifies_until,
+        revoked_at: row.revoked_at,
+        owner: row
+            .owner_type
+            .as_ref()
+            .map(|kind| format!("{kind}:{}", row.owner_id.map_or_else(String::new, |id| id.to_string()))),
+        label: row.label.as_deref(),
+    }
+}
+
+fn owner_columns(owner: Option<&str>) -> Result<(Option<String>, Option<i64>), SentinelError> {
+    match owner.and_then(|owner| owner.rsplit_once(':')) {
+        Some((kind, id)) => {
+            let id = id
+                .parse::<i64>()
+                .map_err(|_| SentinelError::config("owner", "an integer model key"))?;
+            Ok((Some(kind.to_owned()), Some(id)))
+        }
+        None => Ok((None, None)),
     }
 }

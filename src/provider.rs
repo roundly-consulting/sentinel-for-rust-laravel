@@ -33,12 +33,13 @@ impl ServiceProvider for SentinelServiceProvider {
         translation::register(NAMESPACE, &LANG);
         reference::register_default(app);
         crate::manager::register(app);
+        crate::schedule::register(app);
         if app.config().section::<SentinelConfig>().run_migrations {
             app.migrations().add(migrations());
         }
-        crate::schedule::register(app);
     }
 
+    #[allow(unknown_lints, clippy::unused_async_trait_impl)] // the trait's signature (a newer clippy lint)
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         app.config().section::<SentinelConfig>().validate()?;
         Ok(())

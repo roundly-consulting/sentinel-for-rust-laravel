@@ -1,5 +1,7 @@
 //! RFC 9651 structured fields: a strict parser and serializer (PHP's `Http\StructuredFields`).
 
+use std::fmt::Write as _;
+
 use crypto_for_rust_laravel::codec::base64;
 
 use crate::canonical;
@@ -365,7 +367,7 @@ impl<'a> Parser<'a> {
         }
         // Padding is synthesized when missing (RFC 9651 §4.2.7 recipient behavior).
         let mut padded = String::from_utf8_lossy(&content[..body_length]).into_owned();
-        while padded.len() % 4 != 0 {
+        while !padded.len().is_multiple_of(4) {
             padded.push('=');
         }
         base64::decode(&padded)
@@ -563,7 +565,7 @@ pub fn serialize_bare(value: &Bare) -> Parsed<String> {
             let mut out = String::from("%\"");
             for byte in value.bytes() {
                 if byte == b'%' || byte == b'"' || !(0x20..=0x7E).contains(&byte) {
-                    out.push_str(&format!("%{byte:02x}"));
+                    let _ = write!(out, "%{byte:02x}");
                 } else {
                     out.push(char::from(byte));
                 }

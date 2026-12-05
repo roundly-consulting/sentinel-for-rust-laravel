@@ -107,7 +107,7 @@ impl fmt::Debug for KeyMaterial {
             .debug_struct("KeyMaterial")
             .field("algorithm", &self.algorithm)
             .field("material", &"[redacted]")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -786,7 +786,7 @@ pub mod envelope {
                 _ => Err(mismatch(identity, name)),
             }
         };
-        let date = |name: &str| -> Result<Option<Timestamp>, SentinelError> {
+        let moment = |name: &str| -> Result<Option<Timestamp>, SentinelError> {
             nullable(name)?
                 .map(|value| clock::parse_iso(&value).ok_or_else(|| mismatch(identity, name)))
                 .transpose()
@@ -798,10 +798,10 @@ pub mod envelope {
             material: nullable("material")?,
             public: nullable("public")?,
             status: string("status")?,
-            activates_at: date("activates_at")?.ok_or_else(|| mismatch(identity, "activates_at"))?,
-            signs_until: date("signs_until")?,
-            verifies_until: date("verifies_until")?,
-            revoked_at: date("revoked_at")?,
+            activates_at: moment("activates_at")?.ok_or_else(|| mismatch(identity, "activates_at"))?,
+            signs_until: moment("signs_until")?,
+            verifies_until: moment("verifies_until")?,
+            revoked_at: moment("revoked_at")?,
             owner: nullable("owner")?,
             label: if version == VERSION {
                 nullable("label")?

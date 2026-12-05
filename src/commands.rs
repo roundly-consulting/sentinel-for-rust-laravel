@@ -1,0 +1,687 @@
+//! The `sentinel:*` console commands, with the PHP twin's names, arguments, options and lines.
+//! `sentinel:install`, `sentinel:check` and `sentinel:inspect` are not ported (see the docs).
+
+use laravel::console::{Console, command};
+use laravel::time::Timestamp;
+use package_toolkit_for_rust_laravel::reference::ModelRef;
+
+use crate::config::SentinelConfig;
+use crate::data::keys::{GenerateKey, ImportKey, RevokeKey, RotateKey};
+use crate::data::seals::{BaselineOptions, PruneOptions, ResealOptions, ScanOptions};
+use crate::enums::{Algorithm, VerificationStatus};
+use crate::error::SentinelError;
+use crate::seals::ledger::{AnchorPayload, LedgerVerifyOptions};
+use crate::stores::ResealOutcome;
+use crate::traits::sentinel;
+
+/// The largest key file `sentinel:key:import` reads.
+const MAX_KEY_FILE: u64 = 64 * 1024;
+
+/// A string option as PHP reads it: blank is absent.
+fn text(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
+fn ring(value: Option<String>) -> String {
+    text(value).unwrap_or_else(|| SentinelConfig::current().default_ring)
+}
+
+fn at(value: Option<String>) -> Result<Option<Timestamp>, String> {
+    match text(value) {
+        None => Ok(None),
+        Some(value) => value
+            .parse::<Timestamp>()
+            .or_else(|_| format!("{value}Z").parse::<Timestamp>())
+            .map(Some)
+            .map_err(|_| format!("The time [{value}] is not valid; use ISO 8601.")),
+    }
+}
+
+fn owner(kind: Option<String>, id: Option<String>) -> Option<ModelRef> {
+    let (kind, id) = (text(kind)?, text(id)?);
+    Some(match id.parse::<i64>() {
+        Ok(id) => ModelRef::new(kind, id),
+        Err(_) => ModelRef::new(kind, id),
+    })
+}
+
+/// A package error is a line and exit code 1; a framework error stops the command.
+fn fail(console: &mut Console, error: SentinelError) -> laravel::Result<u8> {
+    match error {
+        SentinelError::Framework(error) => Err(laravel::Error::msg(error.to_string())),
+        error => {
+            console.error(error.to_string());
+            Ok(1)
+        }
+    }
+}
+
+/// Checkpoint the ledger and publish the newest checkpoint to the anchors.
+#[command("sentinel:checkpoint")]
+pub async fn checkpoint(
+    /// Ledger entries per checkpoint (default: `SENTINEL_LEDGER_BATCH`).
+    #[arg(long)]
+    batch: Option<usize>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let api = sentinel().await?;
+    let name = crate::seals::ledger::connection_name();
+    let mut made = 0;
+    loop {
+        match api.checkpoint(batch).await {
+            Ok(Some(result)) => {
+                made += 1;
+                console.info(format!(
+                    "[{name}] checkpoint #{} over {} entries (root {}).",
+                    result.seq, result.entries, result.root
+                ));
+                for publication in result.anchors.iter().filter(|publication| !publication.published) {
+                    console.warn(format!(
+                        "Anchor [{}] did not take the checkpoint: {}",
+                        publication.anchor,
+                        publication.error.clone().unwrap_or_default()
+                    ));
+                }
+            }
+            Ok(None) => break,
+            Err(SentinelError::CheckpointConflict(_)) => {
+                console.warn(format!("Another checkpoint run holds [{name}]; skipped."));
+                return Ok(0);
+            }
+            Err(error) => {
+                console.error(format!("[{name}] {error}"));
+                return Ok(1);
+            }
+        }
+    }
+    if made == 0 {
+        console.info(format!("[{name}] nothing to checkpoint."));
+    }
+    Ok(0)
+}
+
+/// Verify every sealed model, and the ledger.
+#[command("sentinel:verify")]
+#[allow(clippy::too_many_arguments)] // the PHP twin's options
+pub async fn verify(
+    /// Morph types (none: every registered sealable model).
+    models: Vec<String>,
+    /// Only this seal.
+    #[arg(long)]
+    seal: Option<String>,
+    /// Rows per chunk.
+    #[arg(long, default_value_t = 500)]
+    chunk: usize,
+    /// At most this many rows in total.
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Also verify checkpoints, anchors and every entity's ledger head.
+    #[arg(long)]
+    ledger: bool,
+    /// The JSON payload of a write-only (log) anchor to compare.
+    #[arg(long)]
+    anchor: Option<String>,
+    /// Print the report as JSON.
+    #[arg(long)]
+    json: bool,
+    /// List at most this many findings.
+    #[arg(long, default_value_t = 1000)]
+    max_findings: usize,
+    /// Exit 0 (with a warning) when there is nothing to scan.
+    #[arg(long)]
+    allow_empty: bool,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let api = sentinel().await?;
+    let models = if models.is_empty() { api.sealables() } else { models };
+    if models.is_empty() && !ledger {
+        if allow_empty {
+            console.warn("No models to scan: register sealable models at boot.");
+            return Ok(0);
+        }
+        console.error("Nothing to verify: register sealable models at boot (--allow-empty accepts an empty run).");
+        return Ok(1);
+    }
+    let manual_anchor = match text(anchor).map(|json| AnchorPayload::decode(&json)).transpose() {
+        Ok(anchor) => anchor,
+        Err(error) => return fail(console, error),
+    };
+    let mut failed = false;
+    let mut reports = Vec::new();
+    for model in &models {
+        let mut options = ScanOptions::new(model.as_str());
+        options.seal.clone_from(&seal);
+        options.chunk = chunk.max(1);
+        options.limit = limit;
+        options.max_findings = max_findings;
+        let report = match api.scan(options).await {
+            Ok(report) => report,
+            Err(error) => return fail(console, error),
+        };
+        failed |= report.has_findings(&[]);
+        reports.push((model.clone(), report));
+    }
+    let ledger_report = if ledger {
+        let options = LedgerVerifyOptions {
+            manual_anchor,
+            ..LedgerVerifyOptions::default()
+        };
+        match api.verify_ledger(options).await {
+            Ok(report) => {
+                failed |= !report.violations().is_empty();
+                Some(report)
+            }
+            Err(error) => return fail(console, error),
+        }
+    } else {
+        None
+    };
+    if json {
+        let scans: Vec<serde_json::Value> = reports
+            .iter()
+            .map(|(model, report)| serde_json::json!({ "model": model, "report": report }))
+            .collect();
+        console.line(serde_json::json!({ "models": scans, "ledger": ledger_report }).to_string());
+        return Ok(u8::from(failed));
+    }
+    for (model, report) in &reports {
+        console.line(format!("[{model}] {} verdicts", report.scanned));
+        for count in &report.counts {
+            console.line(format!("  {:<22} {}", count.status.as_str(), count.count));
+        }
+        for finding in &report.findings {
+            console.line(format!(
+                "  {}#{} [{}] {}{}",
+                finding.sealable_type,
+                finding.sealable_id,
+                finding.seal,
+                finding.status,
+                finding.reason.as_ref().map_or_default(|reason| format!(" ({reason})"))
+            ));
+        }
+        if report.truncated {
+            console.warn("More findings exist than --max-findings lists.");
+        }
+    }
+    if let Some(report) = &ledger_report {
+        if SentinelConfig::current().anchor_names().is_empty() {
+            console.warn("No anchor is configured: a rollback of the whole database is undetectable.");
+        }
+        for finding in &report.findings {
+            console.line(format!("  {} {}", finding.kind, finding.detail));
+        }
+        if report.clean() {
+            console.info("The ledger is intact.");
+        } else {
+            console.error("The ledger has integrity violations.");
+        }
+    }
+    if !failed {
+        console.info("Every sealed model is intact.");
+    }
+    Ok(u8::from(failed))
+}
+
+/// Prune expired idempotency keys and nonces.
+#[command("sentinel:prune")]
+pub async fn prune(
+    /// Only expired idempotency keys.
+    #[arg(long)]
+    idempotency: bool,
+    /// Only expired nonces.
+    #[arg(long)]
+    nonces: bool,
+    /// Count, delete nothing.
+    #[arg(long)]
+    dry_run: bool,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let both = !idempotency && !nonces;
+    let options = PruneOptions {
+        idempotency: both || idempotency,
+        nonces: both || nonces,
+        dry_run,
+    };
+    match sentinel().await?.prune(options).await {
+        Ok(result) => {
+            let verb = if dry_run { "Would prune" } else { "Pruned" };
+            console.info(format!(
+                "{verb} {} idempotency key(s) and {} nonce(s).",
+                result.idempotency_keys, result.nonces
+            ));
+            Ok(0)
+        }
+        Err(error) => fail(console, error),
+    }
+}
+
+/// Generate a key.
+#[command("sentinel:key:generate")]
+#[allow(clippy::too_many_arguments)] // the PHP twin's options
+pub async fn key_generate(
+    /// The key ring (default: `SENTINEL_DEFAULT_RING`).
+    #[arg(long)]
+    ring: Option<String>,
+    /// The algorithm.
+    #[arg(long, default_value = "hmac-sha256")]
+    algorithm: String,
+    /// The key id (default: `<ring>-<Ymd>-<random>`).
+    #[arg(long)]
+    kid: Option<String>,
+    /// Store the key, encrypted, in `sentinel_keys` instead of printing environment lines.
+    #[arg(long)]
+    database: bool,
+    /// When a database key starts signing.
+    #[arg(long)]
+    activate_at: Option<String>,
+    /// The owner's morph type.
+    #[arg(long)]
+    owner_type: Option<String>,
+    /// The owner's key.
+    #[arg(long)]
+    owner_id: Option<String>,
+    /// A short label.
+    #[arg(long)]
+    label: Option<String>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let Some(algorithm) = Algorithm::from_value(&algorithm) else {
+        console.error(
+            "Unknown --algorithm. Use hmac-sha256, hmac-sha384, hmac-sha512, ed25519, ecdsa-p256-sha256 or ecdsa-p384-sha384.",
+        );
+        return Ok(1);
+    };
+    let ring = self::ring(ring);
+    let starts = match at(activate_at) {
+        Ok(at) => at,
+        Err(message) => {
+            console.error(message);
+            return Ok(1);
+        }
+    };
+    let mut request = GenerateKey::new(ring.as_str(), algorithm);
+    request.key_id = text(kid);
+    request.activates_at = starts;
+    request.owner = owner(owner_type, owner_id);
+    request.label = text(label);
+    if !database {
+        request = request.for_config();
+    }
+    let key = match sentinel().await?.generate_key(request).await {
+        Ok(key) => key,
+        Err(error) => return fail(console, error),
+    };
+    if let Some(env) = &key.env {
+        console.warn("Treat these lines as secrets: add them to the environment — never commit or log them.");
+        for line in env.lines() {
+            console.line(line);
+        }
+        return Ok(0);
+    }
+    console.info(format!("Stored key [{ring}:{}] ({algorithm}).", key.key.key_id));
+    if let Some(public) = &key.public {
+        console.line(format!("Public key: {public}"));
+    }
+    Ok(0)
+}
+
+/// Import a key (a partner's public key, or a shared secret).
+#[command("sentinel:key:import")]
+#[allow(clippy::too_many_arguments)] // the PHP twin's options
+pub async fn key_import(
+    /// The key id to store the key under.
+    kid: String,
+    /// The key ring (default: `SENTINEL_DEFAULT_RING`).
+    #[arg(long)]
+    ring: Option<String>,
+    /// The algorithm (required).
+    #[arg(long)]
+    algorithm: Option<String>,
+    /// The key may sign.
+    #[arg(long)]
+    signing: bool,
+    /// A file holding the material: PEM, or `base64:…`.
+    #[arg(long)]
+    file: Option<String>,
+    /// When the key becomes usable.
+    #[arg(long)]
+    activate_at: Option<String>,
+    /// The owner's morph type.
+    #[arg(long)]
+    owner_type: Option<String>,
+    /// The owner's key.
+    #[arg(long)]
+    owner_id: Option<String>,
+    /// A short label.
+    #[arg(long)]
+    label: Option<String>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let Some(algorithm) = algorithm.as_deref().and_then(Algorithm::from_value) else {
+        console.error(
+            "A valid --algorithm is required: hmac-sha256, hmac-sha384, hmac-sha512, ed25519, ecdsa-p256-sha256 or ecdsa-p384-sha384.",
+        );
+        return Ok(1);
+    };
+    let Some(file) = text(file) else {
+        console.error("Pass the material with --file (PEM or base64:…); it is never read from an argument.");
+        return Ok(1);
+    };
+    let material = match tokio::fs::metadata(&file).await {
+        Ok(metadata) if metadata.len() > 0 && metadata.len() <= MAX_KEY_FILE => {
+            tokio::fs::read_to_string(&file).await.ok()
+        }
+        _ => None,
+    };
+    let Some(material) = material.filter(|material| !material.trim().is_empty()) else {
+        console.error("The --file is missing, unreadable, empty or larger than 64 KB.");
+        return Ok(1);
+    };
+    let starts = match at(activate_at) {
+        Ok(at) => at,
+        Err(message) => {
+            console.error(message);
+            return Ok(1);
+        }
+    };
+    let ring = self::ring(ring);
+    let mut request = ImportKey::new(ring.as_str(), kid, algorithm, material.trim());
+    request.signing = signing;
+    request.activates_at = starts;
+    request.owner = owner(owner_type, owner_id);
+    request.label = text(label);
+    match sentinel().await?.import_key(request).await {
+        Ok(key) => {
+            console.info(format!(
+                "Imported key [{}:{}] ({}).",
+                key.ring, key.key_id, key.algorithm
+            ));
+            Ok(0)
+        }
+        Err(error) => fail(console, error),
+    }
+}
+
+/// List Sentinel keys (never their material).
+#[command("sentinel:key:list")]
+pub async fn key_list(
+    /// Only this ring.
+    #[arg(long)]
+    ring: Option<String>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let keys = match sentinel().await?.list_keys(text(ring).as_deref()).await {
+        Ok(keys) => keys,
+        Err(error) => return fail(console, error),
+    };
+    for key in keys {
+        console.line(format!(
+            "{}:{}  {}  {}  {}{}",
+            key.ring,
+            key.key_id,
+            key.algorithm,
+            key.status,
+            key.driver,
+            key.label.map_or_default(|label| format!("  {label}"))
+        ));
+    }
+    Ok(0)
+}
+
+/// Rotate a ring to a new signing key.
+#[command("sentinel:key:rotate")]
+pub async fn key_rotate(
+    /// The key ring (default: `SENTINEL_DEFAULT_RING`).
+    #[arg(long)]
+    ring: Option<String>,
+    /// The new key's algorithm (default: the current key's).
+    #[arg(long)]
+    algorithm: Option<String>,
+    /// When the new database key starts signing.
+    #[arg(long)]
+    activate_at: Option<String>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let mut request = RotateKey::new(self::ring(ring));
+    if let Some(algorithm) = text(algorithm) {
+        let Some(algorithm) = Algorithm::from_value(&algorithm) else {
+            console.error("Unknown --algorithm.");
+            return Ok(1);
+        };
+        request.algorithm = Some(algorithm);
+    }
+    request.activates_at = match at(activate_at) {
+        Ok(at) => at,
+        Err(message) => {
+            console.error(message);
+            return Ok(1);
+        }
+    };
+    let result = match sentinel().await?.rotate_key(request).await {
+        Ok(result) => result,
+        Err(error) => return fail(console, error),
+    };
+    console.info(format!(
+        "New signing key [{}:{}] ({}).",
+        result.current.ring, result.current.key_id, result.current.algorithm
+    ));
+    if let Some(previous) = &result.previous {
+        console.line(format!("Previous key [{}] is now verify-only.", previous.key_id));
+    }
+    if let Some(env) = &result.env {
+        console.warn("Treat these lines as secrets: replace the environment values — never commit or log them.");
+        for line in env.lines() {
+            console.line(line);
+        }
+    }
+    Ok(0)
+}
+
+/// Revoke a key.
+#[command("sentinel:key:revoke")]
+pub async fn key_revoke(
+    /// The key id.
+    kid: String,
+    /// The key ring (default: `SENTINEL_DEFAULT_RING`).
+    #[arg(long)]
+    ring: Option<String>,
+    /// Why the key is revoked (required).
+    #[arg(long)]
+    reason: Option<String>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let Some(reason) = text(reason) else {
+        console.error("A --reason is required.");
+        return Ok(1);
+    };
+    let ring = self::ring(ring);
+    match sentinel()
+        .await?
+        .revoke_key(RevokeKey::new(ring.as_str(), kid.as_str(), reason))
+        .await
+    {
+        Ok(_) => {
+            console.info(format!("Revoked key [{ring}:{kid}]."));
+            Ok(0)
+        }
+        Err(error) => fail(console, error),
+    }
+}
+
+/// Retire a key (it still verifies history).
+#[command("sentinel:key:retire")]
+pub async fn key_retire(
+    /// The key id.
+    kid: String,
+    /// The key ring (default: `SENTINEL_DEFAULT_RING`).
+    #[arg(long)]
+    ring: Option<String>,
+    /// Retire even if seals still use the key.
+    #[arg(long)]
+    force: bool,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let ring = self::ring(ring);
+    if !force {
+        let in_use = laravel::db::table("sentinel_seals")
+            .filter(laravel::db::col("ring").eq(ring.as_str()))
+            .filter(laravel::db::col("key_id").eq(kid.as_str()))
+            .count()
+            .await?;
+        if in_use > 0 {
+            console.error(format!(
+                "{in_use} seal(s) still use key [{ring}:{kid}]; re-seal them first (sentinel:reseal --from-key={kid}) or pass --force."
+            ));
+            return Ok(1);
+        }
+    }
+    match sentinel().await?.retire_key(&ring, &kid).await {
+        Ok(_) => {
+            console.info(format!("Retired key [{ring}:{kid}]."));
+            Ok(0)
+        }
+        Err(error) => fail(console, error),
+    }
+}
+
+/// Re-seal stored key envelopes under the current `APP_KEY`.
+#[command("sentinel:key:reseal")]
+pub async fn key_reseal(
+    /// Only this ring.
+    #[arg(long)]
+    ring: Option<String>,
+    /// Print what would be re-sealed, write nothing.
+    #[arg(long)]
+    dry_run: bool,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let results = match sentinel()
+        .await?
+        .reseal_key_envelopes(text(ring).as_deref(), dry_run)
+        .await
+    {
+        Ok(results) => results,
+        Err(error) => return fail(console, error),
+    };
+    let count = |outcome: ResealOutcome| results.iter().filter(|result| result.outcome == outcome).count();
+    let (resealed, refused, failed) = (
+        count(ResealOutcome::Resealed),
+        count(ResealOutcome::Refused),
+        count(ResealOutcome::Failed),
+    );
+    console.info(if dry_run {
+        format!("{resealed} key(s) would be re-sealed.")
+    } else {
+        format!("Re-sealed {resealed} key(s).")
+    });
+    if failed > 0 {
+        console.error(format!(
+            "{failed} key(s) fail their integrity check and were not re-sealed — find out why before setting SENTINEL_REQUIRE_BOUND_LABEL=true."
+        ));
+    }
+    if refused > 0 {
+        console.error(format!(
+            "{refused} legacy key(s) were refused: SENTINEL_REQUIRE_BOUND_LABEL is on. Turn it off, run sentinel:key:reseal again, then turn it back on."
+        ));
+    }
+    Ok(u8::from(failed > 0 || refused > 0))
+}
+
+/// Re-seal every row of a sealable model.
+#[command("sentinel:reseal")]
+#[allow(clippy::too_many_arguments)] // the PHP twin's options
+pub async fn reseal(
+    /// The morph type.
+    model: String,
+    /// Only this seal.
+    #[arg(long)]
+    seal: Option<String>,
+    /// Only rows sealed by this key id.
+    #[arg(long)]
+    from_key: Option<String>,
+    /// Only rows whose seal definition changed.
+    #[arg(long)]
+    only_outdated: bool,
+    /// Rows per chunk.
+    #[arg(long, default_value_t = 500)]
+    chunk: usize,
+    /// Count, write nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// A reason: acknowledge rows that are not intact instead of skipping them.
+    #[arg(long)]
+    acknowledge: Option<String>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let mut options = ResealOptions::new(model);
+    options.seal = text(seal);
+    options.from_key_id = text(from_key);
+    options.only_outdated = only_outdated;
+    options.chunk = chunk.max(1);
+    options.dry_run = dry_run;
+    options.acknowledge_reason = text(acknowledge);
+    let report = match sentinel().await?.reseal(options).await {
+        Ok(report) => report,
+        Err(error) => return fail(console, error),
+    };
+    console.info(format!(
+        "{}{} re-sealed, {} acknowledged, {} skipped, {} failed.",
+        if dry_run { "(dry run) " } else { "" },
+        report.resealed,
+        report.acknowledged,
+        report.skipped,
+        report.failed
+    ));
+    for result in &report.skipped_results {
+        console.line(format!(
+            "  {}#{} [{}] {}",
+            result.sealable_type, result.sealable_id, result.seal, result.status
+        ));
+    }
+    Ok(u8::from(report.failed > 0))
+}
+
+/// Seal every row of a sealable model that has no seal yet (a baseline).
+#[command("sentinel:seal-missing")]
+pub async fn seal_missing(
+    /// The morph type.
+    model: String,
+    /// Only this seal.
+    #[arg(long)]
+    seal: Option<String>,
+    /// Why these rows are trusted (required, recorded in the ledger).
+    #[arg(long)]
+    reason: Option<String>,
+    /// Rows per chunk.
+    #[arg(long, default_value_t = 500)]
+    chunk: usize,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let Some(reason) = text(reason) else {
+        console.error("A --reason is required: it is recorded in the ledger with every baseline seal.");
+        return Ok(1);
+    };
+    let mut options = BaselineOptions::new(model, reason);
+    options.seal = text(seal);
+    options.chunk = chunk.max(1);
+    let report = match sentinel().await?.seal_missing(options).await {
+        Ok(report) => report,
+        Err(error) => return fail(console, error),
+    };
+    console.info(format!(
+        "{} sealed, {} skipped, {} failed.",
+        report.resealed, report.skipped, report.failed
+    ));
+    for result in &report.skipped_results {
+        let tampered = result.status != VerificationStatus::Intact;
+        console.line(format!(
+            "  {}#{} [{}] {}{}",
+            result.sealable_type,
+            result.sealable_id,
+            result.seal,
+            result.status,
+            if tampered { " (has ledger history)" } else { "" }
+        ));
+    }
+    Ok(u8::from(report.failed > 0))
+}
