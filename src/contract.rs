@@ -11,7 +11,7 @@ use crate::data::health::HealthReport;
 use crate::data::keys::{GenerateKey, GeneratedKey, ImportKey, RevokeKey, RotateKey, RotationResult};
 use crate::data::seals::{
     AcknowledgeTampering, BaselineOptions, PersistOperation, PruneOptions, PruneResult, ResealOptions, ResealReport,
-    ScanOptions, ScanReport, SealRequest, VerificationReport,
+    ResealWhere, ScanOptions, ScanReport, SealRequest, UpdateAndReseal, VerificationReport,
 };
 use crate::enums::{Algorithm, VerificationContext};
 use crate::error::SentinelError;
@@ -113,6 +113,13 @@ pub trait SentinelApi: Send + Sync {
 
     /// Seals every row of a model type that has no seal yet.
     async fn seal_missing(&self, options: BaselineOptions) -> Result<ResealReport, SentinelError>;
+
+    /// Acknowledges every row a filter selects that isn't intact (PHP's `resealWhere`).
+    async fn reseal_where(&self, request: ResealWhere) -> Result<ResealReport, SentinelError>;
+
+    /// A verified mass update: every selected row must be intact, then it is updated and
+    /// re-sealed (PHP's `updateAndReseal`).
+    async fn update_and_reseal(&self, request: UpdateAndReseal) -> Result<ResealReport, SentinelError>;
 
     /// The registered sealable morph types.
     fn sealables(&self) -> Vec<String>;

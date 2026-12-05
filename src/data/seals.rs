@@ -1,5 +1,9 @@
 //! Inputs and results of the sealed-model operations.
 
+use std::fmt;
+use std::sync::Arc;
+
+use laravel::db::{Builder, Expr, IntoExpr};
 use package_toolkit_for_rust_laravel::reference::ModelRef;
 use serde::Serialize;
 
@@ -107,6 +111,83 @@ pub enum PersistOperation {
     SoftDelete,
 }
 
+type Narrow = dyn Fn(Builder) -> Builder + Send + Sync;
+
+/// Narrows the rows a bulk run walks (PHP's `where` closure): it gets the model's table query and
+/// adds conditions. It filters, never orders: the run pages by key and drops any order it adds.
+///
+/// ```ignore
+/// RowFilter::new(|query| query.filter(laravel::db::col("status").eq("draft")))
+/// ```
+#[derive(Clone)]
+pub struct RowFilter(Arc<Narrow>);
+
+impl RowFilter {
+    /// A filter from a function over the table query.
+    pub fn new<F>(filter: F) -> Self
+    where
+        F: Fn(Builder) -> Builder + Send + Sync + 'static,
+    {
+        Self(Arc::new(filter))
+    }
+
+    /// Applies the filter to `query`, dropping any order it set.
+    pub(crate) fn apply(&self, query: Builder) -> Builder {
+        (self.0)(query).unordered()
+    }
+}
+
+impl fmt::Debug for RowFilter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RowFilter(..)")
+    }
+}
+
+/// Two filters are equal when they are the same function.
+impl PartialEq for RowFilter {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RowFilter {}
+
+type Report = dyn Fn(u64) + Send + Sync;
+
+/// Called after each chunk of a bulk run with the rows processed so far (PHP's `progress`).
+#[derive(Clone)]
+pub struct Progress(Arc<Report>);
+
+impl Progress {
+    /// A progress callback.
+    pub fn new<F>(callback: F) -> Self
+    where
+        F: Fn(u64) + Send + Sync + 'static,
+    {
+        Self(Arc::new(callback))
+    }
+
+    /// Reports `processed` rows.
+    pub(crate) fn report(&self, processed: u64) {
+        (self.0)(processed);
+    }
+}
+
+impl fmt::Debug for Progress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Progress(..)")
+    }
+}
+
+/// Two callbacks are equal when they are the same function.
+impl PartialEq for Progress {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Progress {}
+
 /// Verify every row of a sealable model type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanOptions {
@@ -122,6 +203,12 @@ pub struct ScanOptions {
     pub limit: Option<usize>,
     /// At most this many findings kept (1000 by default).
     pub max_findings: usize,
+    /// Fail before scanning when a sealed column is missing from the table.
+    pub check_schema: bool,
+    /// Only the rows this filter selects (PHP's `where`).
+    pub filter: Option<RowFilter>,
+    /// Called after each chunk with the rows processed so far.
+    pub progress: Option<Progress>,
 }
 
 impl ScanOptions {
@@ -134,7 +221,24 @@ impl ScanOptions {
             check_ledger: true,
             limit: None,
             max_findings: 1000,
+            check_schema: false,
+            filter: None,
+            progress: None,
         }
+    }
+
+    /// Only the rows `filter` selects.
+    #[must_use]
+    pub fn filtered(mut self, filter: RowFilter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// Calls `progress` after each chunk.
+    #[must_use]
+    pub fn on_progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
+        self
     }
 
     /// Only the seal `seal`.
@@ -210,6 +314,11 @@ pub struct ResealOptions {
     pub acknowledge_reason: Option<String>,
     /// Who.
     pub actor: Option<ModelRef>,
+    /// Only rows of an older canonical format (PHP's `upgradeFormat`; every row has the current
+    /// format today, so this re-seals nothing it would rotate).
+    pub upgrade_format: bool,
+    /// Called after each chunk with the rows processed so far.
+    pub progress: Option<Progress>,
 }
 
 impl ResealOptions {
@@ -224,7 +333,23 @@ impl ResealOptions {
             dry_run: false,
             acknowledge_reason: None,
             actor: None,
+            upgrade_format: false,
+            progress: None,
         }
+    }
+
+    /// Only rows of an older canonical format.
+    #[must_use]
+    pub const fn upgrade_format(mut self) -> Self {
+        self.upgrade_format = true;
+        self
+    }
+
+    /// Calls `progress` after each chunk.
+    #[must_use]
+    pub fn on_progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
+        self
     }
 
     /// Only the seal `seal`.
@@ -288,6 +413,98 @@ impl BaselineOptions {
             chunk: 500,
             actor: None,
         }
+    }
+}
+
+/// Acknowledge every row a filter selects (PHP's `resealWhere`): each row that isn't intact is
+/// re-sealed with the reason and actor in its ledger entry; intact rows are untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResealWhere {
+    /// The morph type.
+    pub model: String,
+    /// The rows.
+    pub filter: RowFilter,
+    /// Why (required).
+    pub reason: String,
+    /// Who.
+    pub actor: Option<ModelRef>,
+    /// The seal (every seal otherwise).
+    pub seal: Option<String>,
+    /// The page size (500 by default).
+    pub chunk: usize,
+}
+
+impl ResealWhere {
+    /// Acknowledges the rows of `model` that `filter` selects, for `reason`.
+    pub fn new(model: impl Into<String>, filter: RowFilter, reason: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            filter,
+            reason: reason.into(),
+            actor: None,
+            seal: None,
+            chunk: 500,
+        }
+    }
+
+    /// Only the seal `seal`.
+    #[must_use]
+    pub fn seal(mut self, seal: impl Into<String>) -> Self {
+        self.seal = Some(seal.into());
+        self
+    }
+
+    /// Who.
+    #[must_use]
+    pub fn actor(mut self, actor: ModelRef) -> Self {
+        self.actor = Some(actor);
+        self
+    }
+}
+
+/// A deliberate mass update (PHP's `updateAndReseal`): every selected row must verify intact
+/// first (else nothing is written), then the update runs and each row is re-sealed for the reason.
+#[derive(Debug, Clone)]
+pub struct UpdateAndReseal {
+    /// The morph type.
+    pub model: String,
+    /// The rows.
+    pub filter: RowFilter,
+    /// The columns to set.
+    pub values: Vec<(String, Expr)>,
+    /// Why (required).
+    pub reason: String,
+    /// Who.
+    pub actor: Option<ModelRef>,
+    /// The page size (500 by default).
+    pub chunk: usize,
+}
+
+impl UpdateAndReseal {
+    /// Updates the rows of `model` that `filter` selects, for `reason`; add values with [`Self::set`].
+    pub fn new(model: impl Into<String>, filter: RowFilter, reason: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            filter,
+            values: Vec::new(),
+            reason: reason.into(),
+            actor: None,
+            chunk: 500,
+        }
+    }
+
+    /// Sets `column` to `value`.
+    #[must_use]
+    pub fn set(mut self, column: impl Into<String>, value: impl IntoExpr) -> Self {
+        self.values.push((column.into(), value.into_expr()));
+        self
+    }
+
+    /// Who.
+    #[must_use]
+    pub fn actor(mut self, actor: ModelRef) -> Self {
+        self.actor = Some(actor);
+        self
     }
 }
 

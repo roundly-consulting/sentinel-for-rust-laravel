@@ -1,14 +1,17 @@
 //! The `sentinel:*` console commands, with the PHP twin's names, arguments, options and lines.
 //! `sentinel:install`, `sentinel:check` and `sentinel:inspect` are not ported (see the docs).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use laravel::console::{Console, command};
 use laravel::time::Timestamp;
 use package_toolkit_for_rust_laravel::reference::ModelRef;
 
 use crate::config::SentinelConfig;
 use crate::data::keys::{GenerateKey, ImportKey, RevokeKey, RotateKey};
-use crate::data::seals::{BaselineOptions, PruneOptions, ResealOptions, ScanOptions};
-use crate::enums::{Algorithm, HealthStatus, VerificationContext, VerificationStatus};
+use crate::data::seals::{BaselineOptions, Progress, PruneOptions, ResealOptions, ScanOptions};
+use crate::enums::{Algorithm, HealthStatus, LedgerFindingKind, VerificationContext, VerificationStatus};
 use crate::error::SentinelError;
 use crate::seals::ledger::{AnchorPayload, LedgerVerifyOptions};
 use crate::stores::ResealOutcome;
@@ -46,6 +49,60 @@ fn owner(kind: Option<String>, id: Option<String>) -> Option<ModelRef> {
 }
 
 /// A package error is a line and exit code 1; a framework error stops the command.
+/// Runs a bulk `work` under a spinner counting `rows` (PHP's `ShowsProgress`): only on an
+/// interactive terminal, never with `--json`.
+async fn tracked<T>(console: &mut Console, show: bool, rows: &Arc<AtomicU64>, work: impl Future<Output = T>) -> T {
+    if !show || !console.is_interactive() {
+        return work.await;
+    }
+    let Ok(mut spinner) = console.spinner("0 rows") else {
+        return work.await;
+    };
+    let mut work = std::pin::pin!(work);
+    let output = loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), &mut work).await {
+            Ok(output) => break output,
+            Err(_) => {
+                spinner.message(format!("{} rows", rows.load(Ordering::Relaxed)));
+            }
+        }
+    };
+    let _ = spinner.finish(format!("{} rows", rows.load(Ordering::Relaxed)));
+    output
+}
+
+/// A progress callback that keeps the rows processed in `rows`.
+fn counting(rows: &Arc<AtomicU64>) -> Progress {
+    let rows = Arc::clone(rows);
+    Progress::new(move |processed| rows.store(processed, Ordering::Relaxed))
+}
+
+/// PHP's `VerifyCommand::failOn`: statuses and ledger finding kinds, comma-separated or repeated.
+fn parse_fail_on(values: &[String]) -> Result<(Vec<VerificationStatus>, Vec<LedgerFindingKind>), String> {
+    let mut statuses = Vec::new();
+    let mut kinds = Vec::new();
+    for name in values.iter().flat_map(|value| value.split(',')).map(str::trim) {
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(status) = VerificationStatus::from_value(name) {
+            statuses.push(status);
+        } else if let Some(kind) = LedgerFindingKind::from_value(name) {
+            kinds.push(kind);
+        } else {
+            let shown = if name.len() <= 64 && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+                name
+            } else {
+                "(invalid)"
+            };
+            return Err(format!(
+                "The option [--fail-on] names an unknown status or ledger finding [{shown}]."
+            ));
+        }
+    }
+    Ok((statuses, kinds))
+}
+
 fn fail(console: &mut Console, error: SentinelError) -> laravel::Result<u8> {
     match error {
         SentinelError::Framework(error) => Err(laravel::Error::msg(error.to_string())),
@@ -122,7 +179,11 @@ async fn checkpoint_connection(batch: Option<usize>, console: &mut Console) -> l
 
 /// Verify every sealed model, and the ledger.
 #[command("sentinel:verify")]
-#[allow(clippy::too_many_arguments)] // the PHP twin's options
+#[allow(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_lines
+)] // the PHP twin's options
 pub async fn verify(
     /// Morph types (none: every registered sealable model).
     models: Vec<String>,
@@ -141,9 +202,15 @@ pub async fn verify(
     /// The JSON payload of a write-only (log) anchor to compare.
     #[arg(long)]
     anchor: Option<String>,
+    /// Check that every sealed column exists before scanning.
+    #[arg(long)]
+    check_schema: bool,
     /// Print the report as JSON.
     #[arg(long)]
     json: bool,
+    /// Statuses or ledger findings that fail the run (default: every failure and violation).
+    #[arg(long)]
+    fail_on: Vec<String>,
     /// List at most this many findings.
     #[arg(long, default_value_t = 1000)]
     max_findings: usize,
@@ -152,6 +219,13 @@ pub async fn verify(
     allow_empty: bool,
     console: &mut Console,
 ) -> laravel::Result<u8> {
+    let (statuses, kinds) = match parse_fail_on(&fail_on) {
+        Ok(fail_on) => fail_on,
+        Err(message) => {
+            console.error(message);
+            return Ok(2);
+        }
+    };
     let api = sentinel().await?;
     let models = if models.is_empty() { api.sealables() } else { models };
     if models.is_empty() && !ledger {
@@ -174,11 +248,14 @@ pub async fn verify(
         options.chunk = chunk.max(1);
         options.limit = limit;
         options.max_findings = max_findings;
-        let report = match api.scan(options).await {
+        options.check_schema = check_schema;
+        let rows = Arc::new(AtomicU64::new(0));
+        options.progress = Some(counting(&rows));
+        let report = match tracked(console, !json, &rows, api.scan(options)).await {
             Ok(report) => report,
             Err(error) => return fail(console, error),
         };
-        failed |= report.has_findings(&[]);
+        failed |= report.has_findings(&statuses);
         reports.push((model.clone(), report));
     }
     let ledger_report = if ledger {
@@ -188,7 +265,10 @@ pub async fn verify(
         };
         match api.verify_ledger(options).await {
             Ok(report) => {
-                failed |= !report.violations().is_empty();
+                failed |= report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.kind.is_violation() || kinds.contains(&finding.kind));
                 Some(report)
             }
             Err(error) => return fail(console, error),
@@ -622,6 +702,9 @@ pub async fn reseal(
     /// Only rows whose seal definition changed.
     #[arg(long)]
     only_outdated: bool,
+    /// Only rows of an older canonical format.
+    #[arg(long)]
+    upgrade_format: bool,
     /// Rows per chunk.
     #[arg(long, default_value_t = 500)]
     chunk: usize,
@@ -634,13 +717,16 @@ pub async fn reseal(
     console: &mut Console,
 ) -> laravel::Result<u8> {
     let mut options = ResealOptions::new(model);
+    options.upgrade_format = upgrade_format;
+    let rows = Arc::new(AtomicU64::new(0));
+    options.progress = Some(counting(&rows));
     options.seal = text(seal);
     options.from_key_id = text(from_key);
     options.only_outdated = only_outdated;
     options.chunk = chunk.max(1);
     options.dry_run = dry_run;
     options.acknowledge_reason = text(acknowledge);
-    let report = match sentinel().await?.reseal(options).await {
+    let report = match tracked(console, true, &rows, sentinel().await?.reseal(options)).await {
         Ok(report) => report,
         Err(error) => return fail(console, error),
     };
@@ -899,6 +985,19 @@ async fn inspect_row(
         console.error(format!("[{model}] has no row [{id}]."));
         return Ok(false);
     };
+    let schema = if check_schema {
+        (ops.schema)(config.clone()).await?
+    } else {
+        Vec::new()
+    };
+    // The row can't load while its table lacks a column the model reads.
+    if let Some((seal, columns)) = schema.iter().find(|(_, columns)| !columns.is_empty()) {
+        console.line(format!("Schema  MISSING: {}", columns.join(", ")));
+        return Err(SentinelError::InvalidSealDefinition(format!(
+            "Seal [{seal}] of [{model}] covers the column [{}], which its table does not have.",
+            columns[0]
+        )));
+    }
     let api = sentinel().await?;
     let target = ModelRef::new(model, key);
     if !(ops.exists)(key).await? {
@@ -924,12 +1023,7 @@ async fn inspect_row(
         console.new_line();
         console.info(format!("Seal [{name}] of [{model}:{key}]"));
         if check_schema {
-            let schema = if seal.missing_columns.is_empty() {
-                "every sealed column exists".to_owned()
-            } else {
-                format!("MISSING: {}", seal.missing_columns.join(", "))
-            };
-            console.line(format!("Schema  {schema}"));
+            console.line("Schema  every sealed column exists");
         }
         let record = api.current_seal(&target, Some(&name)).await?;
         let result = api

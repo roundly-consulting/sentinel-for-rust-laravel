@@ -49,7 +49,7 @@ impl CheckInstallation {
                 "signing_keys" => Ok(signing_keys(stores).await),
                 "app_key" => Ok(app_key(stores.config())),
                 "tables" => Ok(tables(stores.config()).await),
-                "models" => Ok(models(stores.config())),
+                "models" => Ok(models(stores.config()).await),
                 "anchors" => anchors(stores.config()).await,
                 "checkpoints" => checkpoints(stores.config()).await,
                 "schedule" => Ok(schedule(stores.config())),
@@ -210,8 +210,11 @@ async fn tables(config: &SentinelConfig) -> Verdict {
             .clone()
             .unwrap_or_else(|| db::manager().default_connection_name());
         // No schema introspection in the framework: a table that answers a count exists.
-        let probe = on_connection(connection.as_deref(), || db::table(*table).limit(1).count()).await;
-        if probe.is_err() {
+        let present = on_connection(connection.as_deref(), || {
+            crate::support::probe(db::table(*table).limit(1))
+        })
+        .await;
+        if !present {
             missing.push(format!("{table} on [{name}]"));
         }
     }
@@ -228,7 +231,7 @@ async fn tables(config: &SentinelConfig) -> Verdict {
     }
 }
 
-fn models(config: &SentinelConfig) -> Verdict {
+async fn models(config: &SentinelConfig) -> Verdict {
     let kinds = sealables::all();
     let mut problems = Vec::new();
     let mut warnings = Vec::new();
@@ -238,10 +241,18 @@ fn models(config: &SentinelConfig) -> Verdict {
         let Some(ops) = sealables::find(kind) else { continue };
         match (ops.inspect)(config) {
             Ok(inspection) => {
-                if !inspection.missing_columns.is_empty() {
+                let mut missing: Vec<String> = Vec::new();
+                for (_, columns) in (ops.schema)(config.clone()).await.unwrap_or_default() {
+                    for column in columns {
+                        if !missing.contains(&column) {
+                            missing.push(column);
+                        }
+                    }
+                }
+                if !missing.is_empty() {
                     problems.push(format!(
                         "[{kind}] seals columns its table lacks: {}",
-                        inspection.missing_columns.join(", ")
+                        missing.join(", ")
                     ));
                 }
                 let connection = inspection.connection.map_or_else(|| default.clone(), str::to_owned);

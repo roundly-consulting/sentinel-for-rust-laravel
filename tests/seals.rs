@@ -528,6 +528,8 @@ async fn invalid_definitions_list_every_problem() -> laravel::Result<()> {
         assert!(error.contains(problem), "{problem} missing from {error}");
     }
     let _ = TamperedWritePolicy::Refuse;
+    // The registry is per process: don't depend on another test registering `note` first.
+    register::<common::Note>();
     let unknown = common::Note::query().first().await?.unwrap();
     let error = sentinel()
         .await?

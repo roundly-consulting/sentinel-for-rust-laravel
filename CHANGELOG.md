@@ -24,3 +24,6 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 - `SENTINEL_DB_CONNECTION`, `ledger_connections`, a model's own connection and
   `sentinel:checkpoint --connection`; `SENTINEL_AUTO_SEAL`.
 - Soft deletes: `trash()` re-seals what covers the deleted-at column, as PHP does.
+- `reseal_where` and `update_and_reseal` over the rows a `RowFilter` selects; scan filters,
+  progress callbacks and the schema check; `sentinel:verify --fail-on` / `--check-schema` and
+  `sentinel:reseal --upgrade-format`.

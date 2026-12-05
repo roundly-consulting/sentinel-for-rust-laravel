@@ -32,7 +32,7 @@ use crate::data::keys as keys_input;
 use crate::data::keys::{GeneratedKey, RotationResult};
 use crate::data::seals::{
     AcknowledgeTampering, BaselineOptions, PersistOperation, PruneOptions, PruneResult, ResealOptions, ResealReport,
-    ScanOptions, ScanReport, SealRequest, VerificationReport,
+    ResealWhere, ScanOptions, ScanReport, SealRequest, UpdateAndReseal, VerificationReport,
 };
 use crate::enums::{Algorithm, VerificationContext};
 use crate::error::SentinelError;
@@ -215,6 +215,16 @@ impl SentinelApi for SentinelManager {
     async fn seal_missing(&self, options: BaselineOptions) -> Result<ResealReport, SentinelError> {
         let ops = sealables::require(&options.model)?;
         (ops.seal_missing)(Self::stores(), options).await
+    }
+
+    async fn reseal_where(&self, request: ResealWhere) -> Result<ResealReport, SentinelError> {
+        let ops = sealables::require(&request.model)?;
+        (ops.reseal_where)(Self::stores(), Self::policy().await, request).await
+    }
+
+    async fn update_and_reseal(&self, request: UpdateAndReseal) -> Result<ResealReport, SentinelError> {
+        let ops = sealables::require(&request.model)?;
+        (ops.update_and_reseal)(Self::stores(), request).await
     }
 
     fn sealables(&self) -> Vec<String> {

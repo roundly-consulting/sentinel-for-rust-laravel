@@ -16,7 +16,7 @@ use sentinel_for_rust_laravel::{Call, HasSeals, SentinelApi, SentinelFake, regis
 
 #[test]
 fn the_manager_reaches_every_action() {
-    testing_for_rust_laravel::api::assert_manager_reaches_every_action(DIR, 36);
+    testing_for_rust_laravel::api::assert_manager_reaches_every_action(DIR, 38);
 }
 
 #[laravel::test]

@@ -9,13 +9,13 @@ use std::sync::{LazyLock, RwLock};
 use laravel::container::Inject;
 
 use crate::actions::seals::{
-    AcknowledgeTampering, InspectModel, PersistSealedModel, ReadLedgerHistory, ResealModels, ScanSeals, SealMissing,
-    SealModel, SealedWrite, UnsealModel, VerifyModel, VerifyRetrievedModel,
+    AcknowledgeTampering, InspectModel, PersistSealedModel, ReadLedgerHistory, ResealModels, ResealWhere, ScanSeals,
+    SealMissing, SealModel, SealedWrite, UnsealModel, UpdateAndReseal, VerifyModel, VerifyRetrievedModel,
 };
 use crate::config::SentinelConfig;
 use crate::data::seals::{
     AcknowledgeTampering as AcknowledgeInput, BaselineOptions, PersistOperation, ResealOptions, ResealReport,
-    ScanOptions, ScanReport, SealRequest,
+    ResealWhere as ResealWhereInput, ScanOptions, ScanReport, SealRequest, UpdateAndReseal as UpdateAndResealInput,
 };
 use crate::enums::VerificationContext;
 use crate::error::SentinelError;
@@ -28,9 +28,8 @@ use crate::stores::KeyStores;
 /// What the health check and `sentinel:inspect` read off a model type.
 pub(crate) struct Inspection {
     pub rings: Vec<String>,
-    pub missing_columns: Vec<String>,
     pub connection: Option<&'static str>,
-    /// Per seal: name, ring, algorithms, manifest (`name:tag`), its own missing columns.
+    /// Per seal: name, ring, algorithms, manifest (`name:tag`).
     pub seals: Vec<InspectedSeal>,
 }
 
@@ -40,8 +39,10 @@ pub(crate) struct InspectedSeal {
     pub ring: String,
     pub algorithms: Vec<String>,
     pub manifest: Vec<String>,
-    pub missing_columns: Vec<String>,
 }
+
+/// Per seal, the sealed columns its table lacks.
+pub(crate) type Schema = Vec<(String, Vec<String>)>;
 
 /// `("field (tag)", value)` pairs.
 pub(crate) type Values = Vec<(String, String)>;
@@ -66,6 +67,10 @@ pub(crate) struct Ops {
     pub scan: fn(KeyStores, ScanOptions) -> Fut<ScanReport>,
     pub reseal: fn(KeyStores, Policy, ResealOptions) -> Fut<ResealReport>,
     pub seal_missing: fn(KeyStores, BaselineOptions) -> Fut<ResealReport>,
+    pub reseal_where: fn(KeyStores, Policy, ResealWhereInput) -> Fut<ResealReport>,
+    pub update_and_reseal: fn(KeyStores, UpdateAndResealInput) -> Fut<ResealReport>,
+    /// Per seal, the sealed columns the table lacks (a probe query per column).
+    pub schema: fn(SentinelConfig) -> Fut<Schema>,
     pub exists: fn(i64) -> Fut<bool>,
     pub rings: fn(&SentinelConfig, &str) -> Option<Vec<String>>,
 }
@@ -90,21 +95,8 @@ fn ops<M: Sealable>() -> Ops {
         retrieved: |stores, id| on_model::<M, _>(async move { VerifyRetrievedModel.execute::<M>(&stores, id).await }),
         inspect: |config| {
             let seals = crate::seals::compile::<M>(config)?;
-            let present: Vec<&str> = M::META.columns.iter().map(|column| column.name).collect();
-            let mut missing: Vec<String> = Vec::new();
             let mut inspected = Vec::new();
             for seal in &seals {
-                let lacking: Vec<String> = seal
-                    .columns()
-                    .into_iter()
-                    .filter(|column| !present.contains(column))
-                    .map(str::to_owned)
-                    .collect();
-                for column in &lacking {
-                    if !missing.contains(column) {
-                        missing.push(column.clone());
-                    }
-                }
                 inspected.push(InspectedSeal {
                     name: seal.name.clone(),
                     ring: seal.ring.clone(),
@@ -118,12 +110,10 @@ fn ops<M: Sealable>() -> Ops {
                         .into_iter()
                         .map(|(name, tag)| format!("{name}:{tag}"))
                         .collect(),
-                    missing_columns: lacking,
                 });
             }
             Ok(Inspection {
                 rings: seals.iter().map(|seal| seal.ring.clone()).collect(),
-                missing_columns: missing,
                 connection: M::META.connection,
                 seals: inspected,
             })
@@ -160,6 +150,22 @@ fn ops<M: Sealable>() -> Ops {
         },
         seal_missing: |stores, options| {
             on_model::<M, _>(async move { SealMissing.execute::<M>(&stores, &options).await })
+        },
+        reseal_where: |stores, policy, request| {
+            on_model::<M, _>(async move { ResealWhere.execute::<M>(&stores, policy.as_deref(), &request).await })
+        },
+        update_and_reseal: |stores, request| {
+            on_model::<M, _>(async move { UpdateAndReseal.execute::<M>(&stores, &request).await })
+        },
+        schema: |config| {
+            on_model::<M, _>(async move {
+                let mut missing = Vec::new();
+                for seal in crate::seals::compile::<M>(&config)? {
+                    let lacking = crate::support::missing_columns(M::META.table, &seal.columns()).await;
+                    missing.push((seal.name.clone(), lacking));
+                }
+                Ok(missing)
+            })
         },
         exists: |id| on_model::<M, _>(async move { Ok(crate::seals::engine::reload::<M>(id, false).await?.is_some()) }),
         rings: |config, seal| {

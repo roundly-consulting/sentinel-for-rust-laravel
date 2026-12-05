@@ -6,7 +6,8 @@ use package_toolkit_for_rust_laravel::reference::ModelRef;
 
 use crate::data::seals::{
     AcknowledgeTampering as AcknowledgeInput, BaselineOptions, PersistOperation, ResealOptions, ResealReport,
-    ScanOptions, ScanReport, SealRequest, StatusCount,
+    ResealWhere as ResealWhereInput, RowFilter, ScanOptions, ScanReport, SealRequest, StatusCount,
+    UpdateAndReseal as UpdateAndResealInput,
 };
 use crate::enums::{Reaction, SealEvent, VerificationContext, VerificationStatus};
 use crate::error::SentinelError;
@@ -492,9 +493,14 @@ fn seals_of<M: Sealable>(stores: &KeyStores, seal: Option<&str>) -> Result<Vec<C
     }
 }
 
-/// The keys of the rows of `M` after `after`, a page at a time.
-async fn page<M: Sealable>(after: i64, chunk: usize) -> Result<Vec<i64>, SentinelError> {
-    Ok(db::table(M::META.table)
+/// The keys of the rows of `M` after `after`, a page at a time; only the rows `filter` selects.
+async fn page<M: Sealable>(after: i64, chunk: usize, filter: Option<&RowFilter>) -> Result<Vec<i64>, SentinelError> {
+    let query = db::table(M::META.table);
+    let query = match filter {
+        Some(filter) => filter.apply(query),
+        None => query,
+    };
+    Ok(query
         .filter(db::col(M::META.key.name()).gt(after))
         .order_by(db::col(M::META.key.name()))
         .limit(u64::try_from(chunk.max(1)).unwrap_or(u64::MAX))
@@ -518,18 +524,38 @@ impl ScanSeals {
         options: &ScanOptions,
     ) -> Result<ScanReport, SentinelError> {
         let seals = seals_of::<M>(stores, options.seal.as_deref())?;
+        if options.check_schema {
+            for seal in &seals {
+                if let Some(column) = crate::support::missing_columns(M::META.table, &seal.columns())
+                    .await
+                    .first()
+                {
+                    return Err(SentinelError::InvalidSealDefinition(format!(
+                        "Seal [{}] of [{}] covers the column [{column}], which its table does not have.",
+                        seal.name,
+                        M::META.morph
+                    )));
+                }
+            }
+        }
         let mut scanned = 0_u64;
         let mut rows = 0_usize;
         let mut counts: Vec<StatusCount> = Vec::new();
         let mut findings = Vec::new();
         let mut truncated = false;
         let mut after = i64::MIN;
+        let progress = |rows: usize| {
+            if let Some(progress) = &options.progress {
+                progress.report(u64::try_from(rows).unwrap_or(u64::MAX));
+            }
+        };
         'pages: loop {
-            let ids = page::<M>(after, options.chunk).await?;
+            let ids = page::<M>(after, options.chunk, options.filter.as_ref()).await?;
             let Some(last) = ids.last() else { break };
             after = *last;
             for id in ids {
                 if options.limit.is_some_and(|limit| rows >= limit) {
+                    progress(rows);
                     break 'pages;
                 }
                 rows += 1;
@@ -561,6 +587,7 @@ impl ScanSeals {
                     }
                 }
             }
+            progress(rows);
         }
         counts.sort_by_key(|count| {
             VerificationStatus::ALL
@@ -609,17 +636,22 @@ impl ResealModels {
             ..ResealReport::default()
         };
         let mut after = i64::MIN;
+        let mut processed = 0_u64;
         loop {
-            let ids = page::<M>(after, options.chunk).await?;
+            let ids = page::<M>(after, options.chunk, None).await?;
             let Some(last) = ids.last() else { break };
             after = *last;
             for id in ids {
+                processed += 1;
                 for (seal, current) in seals.iter().zip(&current) {
                     let outcome = self
                         .one(stores, policy, id, seal, options, reason.as_deref(), current)
                         .await?;
                     tally(&mut report, outcome);
                 }
+            }
+            if let Some(progress) = &options.progress {
+                progress.report(processed);
             }
         }
         Ok(report)
@@ -646,7 +678,11 @@ impl ResealModels {
         }
         if rotatable(&verdict) {
             let up_to_date = verdict.status == VerificationStatus::Intact && verdict.key_id.as_deref() == Some(current);
-            if up_to_date || (options.only_outdated && verdict.status != VerificationStatus::Outdated) {
+            // `upgrade_format`: only rows of an older canonical format, and every row has the current one.
+            if options.upgrade_format
+                || up_to_date
+                || (options.only_outdated && verdict.status != VerificationStatus::Outdated)
+            {
                 return Ok(Outcome::Nothing);
             }
             if options.dry_run {
@@ -721,6 +757,180 @@ fn tally(report: &mut ResealReport, outcome: Outcome) {
     }
 }
 
+/// Acknowledges every row a filter selects (PHP's `ResealWhereAction`): like
+/// [`AcknowledgeTampering`] per row and seal; intact rows are untouched. A policy denial stops the
+/// run; any other per-row failure is counted.
+#[derive(Debug, Clone, Default)]
+pub struct ResealWhere;
+
+impl ResealWhere {
+    /// Acknowledges the selected rows of `M`.
+    ///
+    /// # Errors
+    ///
+    /// An invalid definition, an empty reason, a policy refusal, or a database failure.
+    pub async fn execute<M: Sealable>(
+        &self,
+        stores: &KeyStores,
+        policy: Option<&dyn AcknowledgementPolicy>,
+        request: &ResealWhereInput,
+    ) -> Result<ResealReport, SentinelError> {
+        let seals = seals_of::<M>(stores, request.seal.as_deref())?;
+        let reason = reason(stores, &request.reason)?;
+        let mut report = ResealReport::default();
+        let mut after = i64::MIN;
+        loop {
+            let ids = page::<M>(after, request.chunk, Some(&request.filter)).await?;
+            let Some(last) = ids.last() else { break };
+            after = *last;
+            for id in ids {
+                for seal in &seals {
+                    let mut input =
+                        AcknowledgeInput::new(ModelRef::new(M::META.morph, id), reason.clone()).seal(seal.name.clone());
+                    input.actor.clone_from(&request.actor);
+                    match AcknowledgeTampering.execute::<M>(stores, policy, id, &input).await {
+                        Ok(result) if result.acknowledged => report.acknowledged += 1,
+                        Ok(_) => report.skipped += 1,
+                        Err(error @ SentinelError::AcknowledgementDenied(_)) => return Err(error),
+                        Err(_) => report.failed += 1,
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// The deliberate mass update (PHP's `UpdateAndResealAction`): every selected row must verify
+/// intact first, or nothing is written. Then, a chunk per transaction: lock the rows, verify them
+/// again, run the update and re-seal each row for the reason (event `resealed`).
+#[derive(Debug, Clone, Default)]
+pub struct UpdateAndReseal;
+
+impl UpdateAndReseal {
+    /// Updates and re-seals the selected rows of `M`; returns how many rows.
+    ///
+    /// # Errors
+    ///
+    /// A value that names no column, an empty reason, `TamperedModels` when a selected row isn't
+    /// intact (nothing written), or a database failure.
+    pub async fn execute<M: Sealable>(
+        &self,
+        stores: &KeyStores,
+        request: &UpdateAndResealInput,
+    ) -> Result<ResealReport, SentinelError> {
+        for (column, _) in &request.values {
+            if !crate::support::identifiers::is_column(column) {
+                let valid = !column.is_empty()
+                    && column.len() <= 64
+                    && column
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'));
+                return Err(SentinelError::InvalidSealDefinition(format!(
+                    "[{}] is not a column name a mass update may set.",
+                    if valid { column.as_str() } else { "(invalid)" }
+                )));
+            }
+        }
+        let seals = compile::<M>(stores.config())?;
+        let reason = reason(stores, &request.reason)?;
+        let chunk = request.chunk.max(1);
+        // Pass 1, read-only: every selected row, all of them intact.
+        let mut ids = Vec::new();
+        let mut failures = Vec::new();
+        let mut after = i64::MIN;
+        loop {
+            let page = page::<M>(after, chunk, Some(&request.filter)).await?;
+            let Some(last) = page.last() else { break };
+            after = *last;
+            for id in page {
+                ids.push(id);
+                for seal in &seals {
+                    let verdict = engine::verify(stores, id, seal, VerificationContext::Api, false, true).await?;
+                    if !verdict.is_intact() {
+                        failures.push(verdict);
+                    }
+                }
+            }
+        }
+        if !failures.is_empty() {
+            return Err(SentinelError::TamperedModels { results: failures });
+        }
+        let mut updated = 0;
+        for batch in ids.chunks(chunk) {
+            updated += transaction(stores, async || {
+                self.batch::<M>(stores, request, batch, &seals, &reason).await
+            })
+            .await?;
+        }
+        Ok(ResealReport {
+            resealed: updated,
+            ..ResealReport::default()
+        })
+    }
+
+    async fn batch<M: Sealable>(
+        &self,
+        stores: &KeyStores,
+        request: &UpdateAndResealInput,
+        ids: &[i64],
+        seals: &[Compiled<M>],
+        reason: &str,
+    ) -> Result<u64, SentinelError> {
+        let mut locked = Vec::new();
+        let mut failures = Vec::new();
+        let mut sealed = Vec::new();
+        for id in ids {
+            if engine::reload::<M>(*id, true).await?.is_none() {
+                continue;
+            }
+            locked.push(*id);
+            for seal in seals {
+                let verdict = engine::verify(stores, *id, seal, VerificationContext::Write, true, true).await?;
+                if verdict.is_intact() {
+                    sealed.push((*id, seal, verdict.status));
+                } else {
+                    failures.push(verdict);
+                }
+            }
+        }
+        if !failures.is_empty() {
+            return Err(SentinelError::TamperedModels { results: failures });
+        }
+        if locked.is_empty() {
+            return Ok(0);
+        }
+        let mut values = db::Values::new();
+        for (column, value) in &request.values {
+            values = values.set(column, value.clone());
+        }
+        // An Eloquent update touches `updated_at` too.
+        if let Some(stamp) = M::META.updated_at
+            && !request.values.iter().any(|(column, _)| column == stamp.name)
+        {
+            values = values.set(stamp.name, crate::support::clock::now());
+        }
+        db::table(M::META.table)
+            .filter(db::col(M::META.key.name()).is_in(locked.clone()))
+            .update(values)
+            .await?;
+        for (id, seal, status) in sealed {
+            // A lenient seal that was never made stays unmade.
+            if status == VerificationStatus::Unsealed {
+                continue;
+            }
+            let write = SealWrite {
+                reason: Some(reason.to_owned()),
+                actor: request.actor.as_ref(),
+                previous_status: (status == VerificationStatus::Outdated).then_some(VerificationStatus::Outdated),
+                ..SealWrite::event(SealEvent::Resealed)
+            };
+            engine::seal(stores, id, seal, write).await?;
+        }
+        Ok(u64::try_from(locked.len()).unwrap_or(u64::MAX))
+    }
+}
+
 /// Seals every row of a model type that has no seal and no history yet (a baseline).
 #[derive(Debug, Clone, Default)]
 pub struct SealMissing;
@@ -742,7 +952,7 @@ impl SealMissing {
         for seal in &seals {
             let mut after = i64::MIN;
             loop {
-                let ids = page::<M>(after, options.chunk).await?;
+                let ids = page::<M>(after, options.chunk, None).await?;
                 let Some(last) = ids.last() else { break };
                 after = *last;
                 for id in ids {

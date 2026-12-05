@@ -14,7 +14,7 @@ use crate::data::health::HealthReport;
 use crate::data::keys::{GenerateKey, GeneratedKey, ImportKey, RevokeKey, RotateKey, RotationResult};
 use crate::data::seals::{
     AcknowledgeTampering, BaselineOptions, PersistOperation, PruneOptions, PruneResult, ResealOptions, ResealReport,
-    ScanOptions, ScanReport, SealRequest, VerificationReport,
+    ResealWhere, ScanOptions, ScanReport, SealRequest, UpdateAndReseal, VerificationReport,
 };
 use crate::enums::{Algorithm, VerificationContext};
 use crate::error::SentinelError;
@@ -47,6 +47,10 @@ pub enum Call {
     Resealed(String),
     /// `seal_missing` (morph type).
     Baselined(String),
+    /// `reseal_where` (morph type).
+    ResealedWhere(String),
+    /// `update_and_reseal` (morph type).
+    UpdatedAndResealed(String),
     /// `checkpoint`.
     Checkpointed,
     /// `retrieved` (a model loaded through `retrieve`).
@@ -310,6 +314,16 @@ impl SentinelApi for SentinelFake {
     async fn seal_missing(&self, options: BaselineOptions) -> Result<ResealReport, SentinelError> {
         self.record(Call::Baselined(options.model.clone()));
         self.inner.seal_missing(options).await
+    }
+
+    async fn reseal_where(&self, request: ResealWhere) -> Result<ResealReport, SentinelError> {
+        self.record(Call::ResealedWhere(request.model.clone()));
+        self.inner.reseal_where(request).await
+    }
+
+    async fn update_and_reseal(&self, request: UpdateAndReseal) -> Result<ResealReport, SentinelError> {
+        self.record(Call::UpdatedAndResealed(request.model.clone()));
+        self.inner.update_and_reseal(request).await
     }
 
     fn sealables(&self) -> Vec<String> {

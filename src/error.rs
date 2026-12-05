@@ -226,6 +226,13 @@ pub enum SentinelError {
         /// The verdict.
         status: VerificationStatus,
     },
+    /// A mass update refused because selected rows aren't intact; nothing was written.
+    #[error("{} sealed model(s) are not intact; nothing was written.", .results.len())]
+    #[status(409)]
+    TamperedModels {
+        /// The verdicts of the rows that aren't intact.
+        results: Vec<crate::seals::VerificationResult>,
+    },
     /// An anchor refused the newest checkpoint.
     #[error("{0}")]
     #[status(500)]

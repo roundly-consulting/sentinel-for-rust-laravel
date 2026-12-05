@@ -172,6 +172,29 @@ where
     }
 }
 
+/// The columns of `columns` the table lacks (PHP's `Schema::hasColumn`). Laravel Rust has no
+/// schema introspection: a query naming the column fails when it doesn't exist.
+pub(crate) async fn missing_columns(table: &str, columns: &[&str]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for column in columns {
+        let query = laravel::db::table(table.to_owned())
+            .filter(laravel::db::col(*column).is_null())
+            .limit(1);
+        if !probe(query).await {
+            missing.push((*column).to_owned());
+        }
+    }
+    missing
+}
+
+/// Whether `query` runs. In its own transaction (a savepoint inside another): a failed statement
+/// would otherwise abort the caller's PostgreSQL transaction.
+pub(crate) async fn probe(query: laravel::db::Builder) -> bool {
+    laravel::db::transaction(async move |_| query.count().await)
+        .await
+        .is_ok()
+}
+
 /// The connection of the key, idempotency and nonce tables (`None`: the default one).
 pub(crate) fn tables_connection() -> Option<String> {
     laravel::config()
