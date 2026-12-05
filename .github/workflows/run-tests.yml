@@ -113,5 +113,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: "${{ github.event.repository.name }}" }
       - working-directory: ${{ github.event.repository.name }}
-        env: { DB_CONNECTION: pgsql, DATABASE_URL: "postgres://testing:secret@127.0.0.1:5432/testing" }
+        # No debug info: ~30 test binaries with it fill the runner's disk (the linker dies with SIGBUS).
+        env: { DB_CONNECTION: pgsql, DATABASE_URL: "postgres://testing:secret@127.0.0.1:5432/testing", CARGO_PROFILE_DEV_DEBUG: "0" }
         run: cargo test --workspace --features postgres
