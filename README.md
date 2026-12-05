@@ -32,7 +32,12 @@ Requires Rust 1.99 and Laravel Rust 0.2.
 
 ```bash
 cargo add sentinel-for-rust-laravel
+cargo add package-toolkit-for-rust-laravel   # ModelRef, async_trait and Secret in the docs' samples
 ```
+
+The crate's `sqlite`, `postgres` and `mysql` features are for its standalone builds, tests and
+docs.rs only: your app's own `laravel-rust` driver feature (`database-postgres`, `database-mysql` or
+`database-sqlite`) completes the build.
 
 Register `SentinelServiceProvider` and set a key (`sentinel:key:generate` prints one).
 
@@ -41,7 +46,20 @@ Register `SentinelServiceProvider` and set a key (`sentinel:key:generate` prints
 Declare a seal on the model, then write it through Sentinel so the seal follows every change:
 
 ```rust
+use laravel::model::{create, model};
+use laravel::time::Timestamp;
 use sentinel_for_rust_laravel::{HasSeals, Sealable, Seals};
+
+#[model(table = "invoices", morph = "invoice")]
+pub struct Invoice {
+    pub id: i64,
+    pub number: String,
+    pub amount: i64,
+    #[default]
+    pub paid: bool,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
+}
 
 impl Sealable for Invoice {
     fn seals(seals: &mut Seals<Self>) {
