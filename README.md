@@ -20,7 +20,11 @@
 
 # Sentinel for Rust Laravel
 
-Sentinel for Laravel Rust.
+Know when your data was changed behind your application's back, and make every request count
+once. Sentinel seals models with keyed MACs or signatures, detects any change made outside the
+application (a SQL console, a mass update, a restored backup), and adds idempotency keys,
+single-use nonces and RFC 9421 HTTP message signatures. The Rust twin of
+[Sentinel for Laravel](https://github.com/roundly-consulting/sentinel-for-laravel).
 
 ## Installation
 
@@ -30,28 +34,39 @@ Requires Rust 1.99 and Laravel Rust 0.2.
 cargo add sentinel-for-rust-laravel
 ```
 
+Register `SentinelServiceProvider` and set a key (`sentinel:key:generate` prints one).
+
 ## Usage
 
-Register the provider, then use the package through its helper:
+Declare a seal on the model, then write it through Sentinel so the seal follows every change:
 
 ```rust
-use sentinel_for_rust_laravel::{SentinelServiceProvider, sentinel};
+use sentinel_for_rust_laravel::{HasSeals, Sealable, Seals};
 
-Application::configure().with_providers(|providers| {
-    providers.add(SentinelServiceProvider);
-});
+impl Sealable for Invoice {
+    fn seals(seals: &mut Seals<Self>) {
+        seals.seal("financial").string(&["number"]).integer(&["amount"]).boolean(&["paid"]);
+    }
+}
 
-// Anywhere in a request, job or command:
-let greeting = sentinel().await?.greet("Ada").await?;   // "Hello, Ada!", or "Ahoj, Ada!" in sk
+impl HasSeals for Invoice {}
+
+let invoice = sentinel_for_rust_laravel::create(|| async {
+    Ok(create!(Invoice { number: "INV-42", amount: 1250 }).await?)
+}).await?;
+
+invoice.is_intact().await?;                     // true while every seal verifies
 ```
 
-Tests swap in the fake:
+Someone runs `UPDATE invoices SET amount = 0 WHERE id = 42` in a SQL console:
 
 ```rust
-let fake = Arc::new(SentinelFake::default());
-app.swap_as(fake.clone() as Arc<dyn SentinelApi>);
-// … run the code under test …
-fake.assert_greeted("Ada");
+let result = invoice.verify_seal().await?;     // status: Tampered, reason: "mac", changed: ["a:amount"]
+
+sentinel_for_rust_laravel::save(&invoice, || async { /* any write */ Ok(()) }).await;
+                                               // Err(TamperedModel): refused until acknowledged
+
+invoice.acknowledge_tampering("INC-88: refund fixed by the DBA").await?;
 ```
 
 <!-- roundly-docs:start -->
