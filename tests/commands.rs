@@ -247,21 +247,10 @@ async fn a_key_in_use_is_not_retired_without_force(app: Application) -> laravel:
     app.command("sentinel:key:generate --ring=http --kid=http-a --database")
         .await
         .assert_successful();
+    // Typed binds: the factory writes the jsonb manifest, the test only points it at the key.
+    sentinel_for_rust_laravel::models::Seal::factory().create().await?;
     db::table("sentinel_seals")
-        .insert(values! {
-            sealable_type: "invoice",
-            sealable_id: 1_i64,
-            seal: "default",
-            ring: "http",
-            key_id: "http-a",
-            algorithm: "hmac-sha256",
-            format: 1_i64,
-            version: 1_i64,
-            manifest: "{}",
-            mac: "AAAA",
-            event: "sealed",
-            sealed_at: laravel::time::Timestamp::now(),
-        })
+        .update(values! { ring: "http", key_id: "http-a" })
         .await?;
     app.command("sentinel:key:retire http-a --ring=http")
         .await
