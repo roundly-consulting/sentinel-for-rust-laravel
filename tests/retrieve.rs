@@ -409,3 +409,16 @@ async fn a_registered_anchor_takes_and_proves_checkpoints() -> laravel::Result<(
     assert_eq!(anchors.message, "kept");
     Ok(())
 }
+
+#[laravel::test(app = vaulted)]
+async fn a_custom_drivers_key_is_never_rotated_or_printed() -> laravel::Result<()> {
+    let events = laravel::event::fake();
+    let rotated = sentinel()
+        .await?
+        .rotate_key(sentinel_for_rust_laravel::data::keys::RotateKey::new("default"))
+        .await;
+    let error = rotated.expect_err("a custom driver's key must not rotate");
+    assert!(error.to_string().contains("custom driver [vault]"), "{error}");
+    events.assert_not_dispatched::<sentinel_for_rust_laravel::events::KeyRotated>();
+    Ok(())
+}

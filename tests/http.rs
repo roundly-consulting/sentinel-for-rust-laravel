@@ -284,3 +284,171 @@ async fn an_unstored_response_releases_the_key(app: Application) -> laravel::Res
     assert_eq!(laravel::db::table("sentinel_idempotency_keys").count().await?, 0);
     Ok(())
 }
+
+fn lowercase_methods_app() -> Application {
+    common::configure()
+        .with_config(|config, _| {
+            let idempotency = &mut config
+                .section_mut::<sentinel_for_rust_laravel::SentinelConfig>()
+                .idempotency;
+            idempotency.methods = vec!["post".to_owned()];
+            idempotency.replayed_headers = vec!["Content-Type".to_owned(), "X-Order".to_owned()];
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route
+                    .post("/orders", tagged_order)
+                    .middleware(ensure_idempotency(Idempotency::optional()));
+            });
+        })
+        .create()
+}
+
+async fn tagged_order() -> laravel::http::Response {
+    let mut response = laravel::http::Response::new(order().await);
+    response
+        .headers_mut()
+        .insert("x-order", http::HeaderValue::from_static("kept"));
+    response
+}
+
+#[laravel::test(app = lowercase_methods_app)]
+async fn configured_methods_and_replayed_headers_ignore_case(app: Application) -> laravel::Result<()> {
+    let first = app
+        .post("/orders")
+        .header("idempotency-key", "\"order-0000000009\"")
+        .json(serde_json::json!({"a": 1}))
+        .await;
+    first.assert_ok();
+    let again = app
+        .post("/orders")
+        .header("idempotency-key", "\"order-0000000009\"")
+        .json(serde_json::json!({"a": 1}))
+        .await;
+    again
+        .assert_ok()
+        .assert_header("idempotent-replayed", "true")
+        .assert_header("x-order", "kept");
+    assert_eq!(again.text(), first.text());
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn api_verifies_fire_the_rejection_event(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let api = sentinel().await?;
+    let message = sentinel_for_rust_laravel::http::components::Message::outgoing(&sign("{\"a\":1}").await?);
+    api.verify_request_signature(&message, None).await?;
+    let events = event::fake();
+    assert!(api.verify_request_signature(&message, None).await.is_err());
+    events.assert_dispatched_where::<HttpSignatureRejected>(|event| {
+        event.reason == SignatureRejection::Replayed && event.method == "POST" && event.path == "/events"
+    });
+    let response = http::Response::builder().status(201).body(Bytes::new())?;
+    assert!(api.verify_response_signature(&response, None).await.is_err());
+    events.assert_dispatched_where::<HttpSignatureRejected>(|event| {
+        event.reason == SignatureRejection::Missing && event.method == "RESPONSE" && event.path == "201"
+    });
+    Ok(())
+}
+#[laravel::test(app = app)]
+async fn a_deferred_verify_leaves_the_nonce_to_its_commit(app: Application) -> laravel::Result<()> {
+    let api = sentinel().await?;
+    let message = sentinel_for_rust_laravel::http::components::Message::outgoing(&sign("{\"a\":2}").await?);
+    let deferred = api.verify_request_signature_deferred(&message, None).await?;
+    assert!(deferred.has_nonce());
+    // Not recorded yet: an identical copy verifies too.
+    let copy = api.verify_request_signature_deferred(&message, None).await?;
+    let committed = api.commit_signature_nonce(&deferred).await?;
+    assert_eq!(committed.key_id, "partner");
+    let events = event::fake();
+    let again = api.commit_signature_nonce(&copy).await;
+    assert!(matches!(
+        again,
+        Err(sentinel_for_rust_laravel::SentinelError::SignatureRejected {
+            reason: SignatureRejection::Replayed,
+            ..
+        })
+    ));
+    events.assert_dispatched_where::<HttpSignatureRejected>(|event| event.reason == SignatureRejection::Replayed);
+    // A committed nonce is replayed on the deferred path too.
+    assert!(api.verify_request_signature_deferred(&message, None).await.is_err());
+    // A commit once the nonce window has closed is too old.
+    let late = sentinel_for_rust_laravel::http::components::Message::outgoing(&sign("{\"a\":3}").await?);
+    let late = api.verify_request_signature_deferred(&late, None).await?;
+    app.travel(laravel::time::ToSpan::hours(1));
+    let too_old = api.commit_signature_nonce(&late).await;
+    assert!(matches!(
+        too_old,
+        Err(sentinel_for_rust_laravel::SentinelError::SignatureRejected {
+            reason: SignatureRejection::TooOld,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+/// A logged-in user of the host, for the scope checks.
+#[derive(Clone, laravel::auth::Authenticatable)]
+pub struct Member {
+    id: i64,
+    password: Option<laravel::hash::PasswordHash>,
+    remember_token: Option<laravel::auth::RememberToken>,
+}
+
+fn member(id: i64) -> Member {
+    Member {
+        id,
+        password: None,
+        remember_token: None,
+    }
+}
+
+fn unscoped_app() -> Application {
+    common::configure()
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route
+                    .post("/unscoped", order)
+                    .middleware(ensure_idempotency(Idempotency::optional()));
+                route
+                    .post("/scoped", order)
+                    .middleware((scoped, ensure_idempotency(Idempotency::optional())));
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = unscoped_app)]
+async fn a_logged_in_user_never_falls_back_to_the_ip_scope(app: Application) -> laravel::Result<()> {
+    let key = "\"shared-000000001\"";
+    let first = app
+        .post("/unscoped")
+        .acting_as(&member(1))
+        .header("idempotency-key", key)
+        .json(serde_json::json!({}))
+        .await;
+    let other = app
+        .post("/unscoped")
+        .acting_as(&member(2))
+        .header("idempotency-key", key)
+        .json(serde_json::json!({}))
+        .await;
+    // Without the host's `IdempotencyScope` the user can't be told apart: refuse, never share the IP's.
+    first.assert_status(500);
+    other.assert_status(500);
+    assert!(other.header("idempotent-replayed").is_none());
+    // A host scope still works for a logged-in user, and guests keep the IP scope.
+    app.post("/scoped")
+        .acting_as(&member(1))
+        .header("idempotency-key", key)
+        .json(serde_json::json!({}))
+        .await
+        .assert_ok();
+    app.post("/unscoped")
+        .header("idempotency-key", key)
+        .json(serde_json::json!({}))
+        .await
+        .assert_ok();
+    Ok(())
+}

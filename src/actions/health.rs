@@ -468,7 +468,7 @@ async fn key_envelopes(stores: &KeyStores) -> Result<Verdict, SentinelError> {
         return Ok((HealthStatus::Ok, "no ring stores keys in the database".to_owned()));
     }
     let query = Key::query().filter(Key::ring.is_in(rings.clone()));
-    let rows = on_connection(stores.connection(), || query.get()).await?;
+    let rows = on_connection(stores.connection().as_deref(), || query.get()).await?;
     let mut legacy: BTreeMap<String, u64> = BTreeMap::new();
     for row in rows {
         let version = envelope::open(&crate::stores::identity_of(&row), &row.envelope, false)

@@ -19,7 +19,7 @@ use crate::data::seals::{
 use crate::enums::{Algorithm, VerificationContext};
 use crate::error::SentinelError;
 use crate::http::components::Message;
-use crate::http::signatures::{SigningOptions, VerifiedSignature};
+use crate::http::signatures::{DeferredSignature, SigningOptions, VerifiedSignature};
 use crate::idempotency::{IdempotencyDecision, IdempotentCall, IdempotentRequest, IdempotentResult, ResponseSnapshot};
 use crate::macs::IssuedMac;
 use crate::manager::SentinelManager;
@@ -73,6 +73,10 @@ pub enum Call {
     Maced(String),
     /// `sign_request` (key id).
     RequestSigned(String),
+    /// `verify_request_signature_deferred` (profile).
+    SignatureVerifiedDeferred(Option<String>),
+    /// `commit_signature_nonce` (key id).
+    SignatureNonceCommitted(String),
     /// `issue_nonce` (purpose).
     NonceIssued(String),
     /// `prune`.
@@ -196,6 +200,19 @@ impl SentinelFake {
         assert!(
             self.has(&Call::RequestSigned(key_id.to_owned())),
             "expected a request signed with [{key_id}]"
+        );
+    }
+
+    /// Asserts a deferred request verify against `profile` (`None`: the default one).
+    ///
+    /// # Panics
+    ///
+    /// When there was none.
+    #[track_caller]
+    pub fn assert_signature_verified_deferred(&self, profile: Option<&str>) {
+        assert!(
+            self.has(&Call::SignatureVerifiedDeferred(profile.map(str::to_owned))),
+            "expected a deferred signature verify against {profile:?}"
         );
     }
 }
@@ -416,6 +433,20 @@ impl SentinelApi for SentinelFake {
         profile: Option<&str>,
     ) -> Result<VerifiedSignature, SentinelError> {
         self.inner.verify_request_signature(message, profile).await
+    }
+
+    async fn verify_request_signature_deferred(
+        &self,
+        message: &Message,
+        profile: Option<&str>,
+    ) -> Result<DeferredSignature, SentinelError> {
+        self.record(Call::SignatureVerifiedDeferred(profile.map(str::to_owned)));
+        self.inner.verify_request_signature_deferred(message, profile).await
+    }
+
+    async fn commit_signature_nonce(&self, deferred: &DeferredSignature) -> Result<VerifiedSignature, SentinelError> {
+        self.record(Call::SignatureNonceCommitted(deferred.signature.key_id.clone()));
+        self.inner.commit_signature_nonce(deferred).await
     }
 
     async fn verify_response_signature(

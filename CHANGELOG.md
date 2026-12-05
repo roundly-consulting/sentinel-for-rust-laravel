@@ -27,3 +27,31 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 - `reseal_where` and `update_and_reseal` over the rows a `RowFilter` selects; scan filters,
   progress callbacks and the schema check; `sentinel:verify --fail-on` / `--check-schema` and
   `sentinel:reseal --upgrade-format`.
+- `verify_request_signature_deferred` + `commit_signature_nonce` (`DeferredSignature`), PHP's
+  deferred verify.
+
+### Changed
+
+- The key, idempotency and nonce tables use the application's default connection when
+  `SENTINEL_DB_CONNECTION` is unset, never the connection of the model or ledger being worked on.
+- The PHP twin's after-commit events (key lifecycle, `ModelSealed`, `SealRemoved`,
+  `TamperAcknowledged`, `LedgerCheckpointed`) reach listeners once the transaction commits.
+- `SENTINEL_ACKNOWLEDGE_ABILITY` fails the boot: Laravel Rust has no string Gate abilities, so bind
+  an `AcknowledgementPolicy`.
+- `idempotency.methods` and `idempotency.replayed_headers` are validated at boot and matched
+  without regard to case.
+- `ensure_idempotency` refuses a request with a logged-in user but no `IdempotencyScope`
+  (`IdempotencyScopeMissing`, 500) instead of scoping it by IP, where users behind one address
+  could replay each other's responses.
+- `GeneratedKey`, `RotationResult`, `ImportKey`, `IssuedNonce`, `IdempotentRequest` and
+  `IdempotencyDecision` redact their secrets in `Debug`.
+
+### Fixed
+
+- Key rotation runs in one transaction under the ring lock (pg advisory lock, MySQL `GET_LOCK`):
+  racing rotations leave one signer, and a rotation that fails part-way stores nothing.
+- Rotating a ring whose key a custom driver holds is refused (`CustomKeyDriver`) instead of
+  printing the key as a "previous" entry.
+- Structured-field dictionaries and parameters parse in linear time.
+- `sealing.transaction_attempts` retries deadlocks again; a sealed write runs once.
+- `verify_request_signature` / `verify_response_signature` fire `HttpSignatureRejected`.

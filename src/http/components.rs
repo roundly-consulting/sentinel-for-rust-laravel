@@ -288,6 +288,7 @@ fn derived(message: &Message, component: &str) -> Result<String, SentinelError> 
 /// A component that breaks those rules.
 pub fn covered(items: &[Item]) -> Result<Vec<String>, SentinelError> {
     let mut components: Vec<String> = Vec::with_capacity(items.len());
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
     for item in items {
         let Bare::String(name) = &item.value else {
             return Err(rejected(SignatureRejection::Malformed));
@@ -298,7 +299,7 @@ pub fn covered(items: &[Item]) -> Result<Vec<String>, SentinelError> {
         if !item.parameters.is_empty() || !supported(name) {
             return Err(rejected(SignatureRejection::UnsupportedComponent));
         }
-        if components.contains(name) {
+        if !seen.insert(name.as_str()) {
             return Err(rejected(SignatureRejection::Malformed));
         }
         components.push(name.clone());

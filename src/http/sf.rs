@@ -1,5 +1,6 @@
 //! RFC 9651 structured fields: a strict parser and serializer (PHP's `Http\StructuredFields`).
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use crypto_for_rust_laravel::codec::base64;
@@ -74,11 +75,15 @@ pub enum Member {
 /// A dictionary, in order; a repeated key keeps its first position and its last value.
 pub type Dictionary = Vec<(String, Member)>;
 
-fn set_member(dictionary: &mut Dictionary, key: String, member: Member) {
-    if let Some(entry) = dictionary.iter_mut().find(|(name, _)| *name == key) {
-        entry.1 = member;
+/// Inserts into an ordered `Vec` of pairs through a key index, so a repeated key keeps its first
+/// position and its last value in linear time: parsing an attacker's header of many distinct keys
+/// must not be quadratic.
+fn insert_indexed<V>(entries: &mut Vec<(String, V)>, index: &mut HashMap<String, usize>, key: String, value: V) {
+    if let Some(entry) = index.get(&key).and_then(|position| entries.get_mut(*position)) {
+        entry.1 = value;
     } else {
-        dictionary.push((key, member));
+        index.insert(key.clone(), entries.len());
+        entries.push((key, value));
     }
 }
 
@@ -120,6 +125,7 @@ pub fn parse_list(field: &str) -> Parsed<Vec<Member>> {
 pub fn parse_dictionary(field: &str) -> Parsed<Dictionary> {
     let mut parser = Parser::new(field)?;
     let mut members = Vec::new();
+    let mut index = HashMap::new();
     while !parser.done() {
         let key = parser.key()?;
         let member = if parser.peek() == Some(b'=') {
@@ -131,7 +137,7 @@ pub fn parse_dictionary(field: &str) -> Parsed<Dictionary> {
                 parameters: parser.parameters()?,
             })
         };
-        set_member(&mut members, key, member);
+        insert_indexed(&mut members, &mut index, key, member);
         parser.separator()?;
     }
     Ok(members)
@@ -257,6 +263,7 @@ impl<'a> Parser<'a> {
 
     fn parameters(&mut self) -> Parsed<Parameters> {
         let mut parameters = Parameters::default();
+        let mut index = HashMap::new();
         while self.peek() == Some(b';') {
             self.position += 1;
             self.skip(b" ");
@@ -267,7 +274,7 @@ impl<'a> Parser<'a> {
             } else {
                 Bare::Boolean(true)
             };
-            parameters.set(&key, value);
+            insert_indexed(&mut parameters.0, &mut index, key, value);
         }
         Ok(parameters)
     }

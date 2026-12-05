@@ -320,6 +320,89 @@ pub struct Authenticated {
     pub until: i64,
 }
 
+/// A request signature verified with its nonce NOT yet recorded, what
+/// [`verify_request_signature_deferred`](crate::SentinelApi::verify_request_signature_deferred)
+/// returns. Everything was checked, including that the nonce is unused; hand it to
+/// [`commit_signature_nonce`](crate::SentinelApi::commit_signature_nonce) once the request is
+/// accepted, before acting on it. Until then an identical copy verifies too. Only the verifier
+/// builds one (a hand-built one would commit under whatever it claims).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeferredSignature {
+    /// The signature.
+    pub signature: VerifiedSignature,
+    /// The signing key's nonce scope, as on the eager path.
+    pub nonce_scope: String,
+    /// When the nonce's record would expire (`created + max_age + clock_skew + 1`, seconds since
+    /// the epoch): a commit from then on is `too_old`.
+    pub nonce_until: i64,
+    /// The request method (for the rejection event).
+    pub method: String,
+    /// The request path (for the rejection event).
+    pub path: String,
+}
+
+impl DeferredSignature {
+    /// Whether the signature carries a nonce for the commit to record.
+    pub const fn has_nonce(&self) -> bool {
+        self.signature.nonce.is_some()
+    }
+}
+
+/// Verifies `message` like [`verify`] (a nonce already recorded is `replayed`) but leaves the
+/// nonce unrecorded, for [`commit_nonce`].
+///
+/// # Errors
+///
+/// [`SentinelError::SignatureRejected`] with the PHP twin's reason, or a nonce store failure.
+pub async fn verify_deferred(
+    stores: &KeyStores,
+    message: &Message,
+    profile: &SignatureProfile,
+    now: i64,
+) -> Result<DeferredSignature, SentinelError> {
+    let authenticated = authenticate(stores, message, profile, now).await?;
+    if let Some(nonce) = &authenticated.signature.nonce
+        && crate::nonces::seen(&authenticated.scope, nonce).await?
+    {
+        return Err(rejected(
+            SignatureRejection::Replayed,
+            Some(authenticated.signature.key_id.as_str()),
+        ));
+    }
+    Ok(DeferredSignature {
+        signature: authenticated.signature,
+        nonce_scope: authenticated.scope,
+        nonce_until: authenticated.until,
+        method: message.method.clone(),
+        path: message.path.clone(),
+    })
+}
+
+/// Records the nonce of a [`DeferredSignature`], once: of any number of concurrent commits of one
+/// nonce exactly one succeeds, the others are `replayed`. A commit from `nonce_until` on is
+/// `too_old` (an already-expired record could not keep a second late commit out). A signature
+/// without a nonce passes.
+///
+/// # Errors
+///
+/// [`SentinelError::SignatureRejected`] (`replayed`, `too_old`), or a nonce store failure.
+pub async fn commit_nonce(deferred: &DeferredSignature, now: i64) -> Result<VerifiedSignature, SentinelError> {
+    let signature = &deferred.signature;
+    let Some(nonce) = &signature.nonce else {
+        return Ok(signature.clone());
+    };
+    let key_id = Some(signature.key_id.as_str());
+    if now >= deferred.nonce_until {
+        return Err(rejected(SignatureRejection::TooOld, key_id));
+    }
+    let until = Timestamp::from_second(deferred.nonce_until).unwrap_or(Timestamp::MAX);
+    if !crate::nonces::remember(&deferred.nonce_scope, nonce, until).await? {
+        return Err(rejected(SignatureRejection::Replayed, key_id));
+    }
+    Ok(signature.clone())
+}
+
 /// `http:` + the first 40 hex digits of `sha256(ring \0 kid)`.
 pub fn nonce_scope(ring: &str, key_id: &str) -> String {
     let digest = hex::encode(Digest::new(HashAlgorithm::Sha256).raw(format!("{ring}\0{key_id}")));

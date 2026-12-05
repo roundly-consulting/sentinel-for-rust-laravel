@@ -1,5 +1,8 @@
 //! The package's events, with the PHP twin's names and payload fields. Sealable models travel as
-//! their morph type and key, never as class names. Every event runs its listeners at dispatch.
+//! their morph type and key, never as class names. The PHP twin's `ShouldDispatchAfterCommit`
+//! events (the key lifecycle, `ModelSealed`, `SealRemoved`, `TamperAcknowledged`,
+//! `LedgerCheckpointed`) reach their listeners once the open transaction commits, and never when
+//! it rolls back; the others run their listeners at dispatch.
 
 use laravel::event::Event;
 
@@ -10,7 +13,6 @@ use crate::enums::{
 
 /// A key was generated in a ring's database store.
 #[derive(Debug, Clone, Event)]
-#[event(at_dispatch)]
 pub struct KeyGenerated {
     /// The ring.
     pub ring: String,
@@ -22,7 +24,6 @@ pub struct KeyGenerated {
 
 /// A key was imported.
 #[derive(Debug, Clone, Event)]
-#[event(at_dispatch)]
 pub struct KeyImported {
     /// The ring.
     pub ring: String,
@@ -66,7 +67,6 @@ impl KeyIntegrityViolated {
 
 /// A key was retired (verifies history only).
 #[derive(Debug, Clone, Event)]
-#[event(at_dispatch)]
 pub struct KeyRetired {
     /// The ring.
     pub ring: String,
@@ -78,7 +78,6 @@ pub struct KeyRetired {
 
 /// A key was revoked.
 #[derive(Debug, Clone, Event)]
-#[event(at_dispatch)]
 pub struct KeyRevoked {
     /// The ring.
     pub ring: String,
@@ -96,7 +95,6 @@ pub struct KeyRevoked {
 
 /// A ring rotated to a new signing key.
 #[derive(Debug, Clone, Event)]
-#[event(at_dispatch)]
 pub struct KeyRotated {
     /// The ring.
     pub ring: String,
@@ -110,7 +108,6 @@ pub struct KeyRotated {
 
 /// A model was sealed (or re-sealed, acknowledged, rotated, baselined).
 #[derive(Debug, Clone, Event)]
-#[event(at_dispatch)]
 pub struct ModelSealed {
     /// The morph type.
     pub sealable_type: String,
@@ -132,7 +129,6 @@ pub struct ModelSealed {
 
 /// A seal was removed (the row deleted, or unsealed).
 #[derive(Debug, Clone, Event)]
-#[event(at_dispatch)]
 pub struct SealRemoved {
     /// The morph type.
     pub sealable_type: String,
@@ -170,7 +166,6 @@ pub struct TamperDetected {
 
 /// An out-of-band change was acknowledged and re-sealed.
 #[derive(Debug, Clone, Event)]
-#[event(at_dispatch)]
 pub struct TamperAcknowledged {
     /// The morph type.
     pub sealable_type: String,
@@ -194,7 +189,6 @@ pub struct TamperAcknowledged {
 
 /// A checkpoint was written.
 #[derive(Debug, Clone, Event)]
-#[event(at_dispatch)]
 pub struct LedgerCheckpointed {
     /// The connection.
     pub connection: String,

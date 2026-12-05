@@ -47,6 +47,18 @@ async fn every_invalid_setting_names_its_key() -> laravel::Result<()> {
             Box::new(|config| config.idempotency.max_length = 300),
         ),
         ("idempotency.ttl", Box::new(|config| config.idempotency.ttl = 0)),
+        (
+            "idempotency.methods",
+            Box::new(|config| config.idempotency.methods = Vec::new()),
+        ),
+        (
+            "idempotency.methods",
+            Box::new(|config| config.idempotency.methods = vec!["PO ST".to_owned()]),
+        ),
+        (
+            "idempotency.replayed_headers",
+            Box::new(|config| config.idempotency.replayed_headers = vec!["content type".to_owned()]),
+        ),
         ("nonces.length", Box::new(|config| config.nonce_length = 10)),
         (
             "keys.rings.Bad",

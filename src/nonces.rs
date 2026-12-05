@@ -36,8 +36,9 @@ pub fn route_purpose(route: &str) -> String {
     }
 }
 
-/// An issued nonce: hand `value` to the client; only its digest is stored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// An issued nonce: hand `value` to the client; only its digest is stored. Its `Debug` redacts
+/// the value (a bearer secret).
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct IssuedNonce {
     /// The nonce.
     pub value: String,
@@ -45,6 +46,17 @@ pub struct IssuedNonce {
     pub purpose: String,
     /// When it expires.
     pub expires_at: Timestamp,
+}
+
+impl std::fmt::Debug for IssuedNonce {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IssuedNonce")
+            .field("value", &"[redacted]")
+            .field("purpose", &self.purpose)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 fn subject_key(subject: Option<&ModelRef>) -> Result<(Option<String>, Option<i64>), SentinelError> {
@@ -224,7 +236,7 @@ impl DatabaseNonceStore {
     /// The store over `config`.
     pub fn new(config: &SentinelConfig) -> Self {
         Self {
-            connection: config.connection.clone().filter(|name| !name.trim().is_empty()),
+            connection: crate::support::key_connection(config.connection.as_deref()),
         }
     }
 }

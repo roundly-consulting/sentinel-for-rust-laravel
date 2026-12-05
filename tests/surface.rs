@@ -16,7 +16,7 @@ use sentinel_for_rust_laravel::{Call, HasSeals, SentinelApi, SentinelFake, regis
 
 #[test]
 fn the_manager_reaches_every_action() {
-    testing_for_rust_laravel::api::assert_manager_reaches_every_action(DIR, 38);
+    testing_for_rust_laravel::api::assert_manager_reaches_every_action(DIR, 40);
 }
 
 #[laravel::test]
@@ -30,10 +30,22 @@ async fn an_invalid_setting_stops_the_boot() {
         ("SENTINEL_ON_TAMPERED_WRITE", "explode"),
         ("SENTINEL_ANCHORS", "carrier-pigeon"),
         ("SENTINEL_SCHEDULE_PRUNE", "fortnightly"),
+        // A string Gate ability can't be checked in Laravel Rust: never ignored silently.
+        ("SENTINEL_ACKNOWLEDGE_ABILITY", "acknowledge-tampering"),
     ] {
         let booted = common::configure().with_env(key, value).create().boot().await;
         assert!(booted.is_err(), "{key}={value} booted");
     }
+}
+
+#[laravel::test]
+async fn a_blank_acknowledge_ability_still_boots() {
+    let booted = common::configure()
+        .with_env("SENTINEL_ACKNOWLEDGE_ABILITY", " ")
+        .create()
+        .boot()
+        .await;
+    booted.unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[laravel::test(app = common::sealing)]
@@ -167,6 +179,8 @@ async fn the_fake_forwards_every_contract_method(app: Application) -> laravel::R
     let _ = api.sign_request(request, "k1", &SigningOptions::new()).await;
     let incoming = Message::outgoing(&http::Request::post("https://example.com/a").body(Bytes::new())?);
     let _ = api.verify_request_signature(&incoming, None).await;
+    let _ = api.verify_request_signature_deferred(&incoming, None).await;
+    fake.assert_signature_verified_deferred(None);
     let response = http::Response::builder().status(200).body(Bytes::new())?;
     let _ = api.verify_response_signature(&response, None).await;
     let claim = IdempotentRequest {

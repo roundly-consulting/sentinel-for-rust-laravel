@@ -533,3 +533,37 @@ async fn rfc_rsa_pss_vectors_are_unsupported() {
     .await
     .unwrap();
 }
+
+/// Distinct keys parse in linear time: a large unauthenticated `Signature-Input` must not burn
+/// CPU quadratically before the signature is checked.
+#[test]
+fn large_dictionaries_and_parameter_lists_parse_in_linear_time() {
+    let members: Vec<String> = (0..100_000).map(|index| format!("k{index}")).collect();
+    let started = std::time::Instant::now();
+    let dictionary = sf::parse_dictionary(&members.join(", ")).unwrap();
+    assert_eq!(dictionary.len(), 100_000);
+    let item = sf::parse_item(&format!("a;{}", members.join(";"))).unwrap();
+    assert_eq!(item.parameters.0.len(), 100_000);
+    let names: Vec<String> = (0..20_000).map(|index| format!("\"x-h{index}\"")).collect();
+    let list = sf::parse_list(&format!("({})", names.join(" "))).unwrap();
+    let Member::InnerList(items, _) = &list[0] else {
+        panic!("an inner list");
+    };
+    assert_eq!(
+        sentinel_for_rust_laravel::http::components::covered(items)
+            .unwrap()
+            .len(),
+        20_000
+    );
+    // Quadratic parsing took minutes at this size; linear takes well under a second.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    // A repeated key keeps its first position and its last value.
+    let repeated = sf::parse_dictionary("a=1, b=2, a=3").unwrap();
+    assert_eq!(sf::serialize_dictionary(&repeated).unwrap(), "a=3, b=2");
+    let repeated = sf::parse_item("x;a=1;b;a=3").unwrap();
+    assert_eq!(sf::serialize_item(&repeated).unwrap(), "x;a=3;b");
+}

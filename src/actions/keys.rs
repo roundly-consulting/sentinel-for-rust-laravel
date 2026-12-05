@@ -302,8 +302,13 @@ impl ImportKey {
     }
 }
 
+/// A rotation racing another key write of its ring can deadlock on MySQL's gap locks; the loser
+/// retries.
+const ROTATE_ATTEMPTS: u32 = 10;
+
 /// Rotates a ring to a new signing key: a database ring stores it and ends the old signers;
-/// a `config` ring gets the environment lines to paste.
+/// a `config` ring gets the environment lines to paste. A custom driver's key is refused
+/// ([`SentinelError::CustomKeyDriver`]): its own store rotates it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RotateKey;
 
@@ -319,23 +324,44 @@ impl RotateKey {
         request: input::RotateKey,
     ) -> Result<RotationResult, SentinelError> {
         let config = stores.config().ring(&request.ring)?.clone();
-        let current = match stores.signing_key(&request.ring).await {
-            Ok(key) => Some(key),
+        let current = match stores.signing_key_from(&request.ring).await {
+            Ok(found) => Some(found),
             Err(SentinelError::NoSigningKey(_)) => None,
             Err(error) => return Err(error),
         };
         let algorithm = request
             .algorithm
-            .or_else(|| current.as_ref().map(SealingKey::algorithm))
+            .or_else(|| current.as_ref().map(|(key, _)| key.algorithm()))
             .unwrap_or(config.algorithm);
         allowed(stores, &request.ring, algorithm)?;
+        // Only a config key is rotated by printing environment lines: a custom driver's key would
+        // be printed as a "previous" entry (its secret) for a rotation that never happens.
+        if let Some((_, driver)) = current
+            .as_ref()
+            .filter(|(_, driver)| driver != "database" && driver != "config")
+        {
+            let shown = if identifiers::is_driver_name(driver) {
+                driver.as_str()
+            } else {
+                "(invalid)"
+            };
+            return Err(SentinelError::CustomKeyDriver {
+                ring: request.ring.clone(),
+                driver: shown.to_owned(),
+            });
+        }
         let in_database = current
             .as_ref()
-            .map_or_else(|| stores.writable(&request.ring), |key| key.driver == "database");
+            .map_or_else(|| stores.writable(&request.ring), |(_, driver)| driver == "database");
         let result = if in_database {
-            crate::support::on_connection(stores.connection(), || Self::database(stores, &request, algorithm)).await?
+            Self::database(stores, &request, algorithm).await?
         } else {
-            Self::config(&request.ring, config.previous.expose(), algorithm, current.as_ref())?
+            Self::config(
+                &request.ring,
+                config.previous.expose(),
+                algorithm,
+                current.as_ref().map(|(key, _)| key),
+            )?
         };
         fire(KeyRotated {
             ring: request.ring.clone(),
@@ -347,30 +373,41 @@ impl RotateKey {
         Ok(result)
     }
 
+    /// Under the ring's lock, in one transaction on the key connection: the new key is stored and
+    /// every older key of the ring that could still sign stops signing when it activates. A
+    /// concurrent rotation waits for the lock and then ends this one's key too, so one key signs
+    /// at a time, also when the ring had no key to lock yet (PHP's `RingLock::transaction`).
     async fn database(
         stores: &KeyStores,
         request: &input::RotateKey,
         algorithm: Algorithm,
     ) -> Result<RotationResult, SentinelError> {
+        let name = stores.connection();
+        let connection = match name.as_deref() {
+            Some(name) => laravel::db::connection(name)?,
+            None => laravel::db::manager().default_connection()?,
+        };
+        let ring = request.ring.clone();
+        crate::support::on_connection(name.as_deref(), || {
+            ring_lock::transaction(&connection, &ring, ROTATE_ATTEMPTS, async || {
+                Self::locked(stores, request, algorithm).await
+            })
+        })
+        .await
+    }
+
+    async fn locked(
+        stores: &KeyStores,
+        request: &input::RotateKey,
+        algorithm: Algorithm,
+    ) -> Result<RotationResult, SentinelError> {
         let activates_at = clock::truncate(request.activates_at.unwrap_or_else(clock::now));
+        let signers = Self::lock_signers(&request.ring, activates_at).await?;
         let current = match stores.signing_key(&request.ring).await {
             Ok(key) => Some(key),
             Err(SentinelError::NoSigningKey(_)) => None,
             Err(error) => return Err(error),
         };
-        // The ring's signers, locked; the new key ends their signing (D-S6: a row lock, not a
-        // named lock).
-        let signers: Vec<String> = Key::query()
-            .filter(Key::ring.eq(request.ring.as_str()))
-            .filter(Key::status.eq(KeyStatus::Active))
-            .filter(Key::signs_until.is_null() | Key::signs_until.gt(activates_at))
-            .order_by(Key::id.asc())
-            .lock_for_update()
-            .get()
-            .await?
-            .into_iter()
-            .map(|key| key.kid)
-            .collect();
         let material = KeyMaterial::generate(algorithm)?;
         let key_id = generate_key_id(&request.ring)?;
         let new = stores
@@ -404,6 +441,30 @@ impl RotateKey {
             previous: previous.as_ref().map(KeyInfo::of),
             env: None,
         })
+    }
+
+    /// Locks the ring's keys that may sign past `at`. Waiting for a row lock can end after
+    /// another key write committed a key this read could not see yet: lock again until two reads
+    /// agree (PHP's `lockSigners`).
+    async fn lock_signers(ring: &str, at: Timestamp) -> Result<Vec<String>, SentinelError> {
+        let mut locked: Option<Vec<String>> = None;
+        loop {
+            let read: Vec<String> = Key::query()
+                .filter(Key::ring.eq(ring))
+                .filter(Key::status.eq(KeyStatus::Active))
+                .filter(Key::signs_until.is_null() | Key::signs_until.gt(at))
+                .order_by(Key::id.asc())
+                .lock_for_update()
+                .get()
+                .await?
+                .into_iter()
+                .map(|key| key.kid)
+                .collect();
+            if locked.as_ref() == Some(&read) {
+                return Ok(read);
+            }
+            locked = Some(read);
+        }
     }
 
     fn config(
@@ -558,7 +619,7 @@ impl ResealKeyEnvelopes {
         let mut results = Vec::new();
         for name in rings {
             let query = Key::query().filter(Key::ring.eq(name.as_str())).order_by(Key::id.asc());
-            let key_ids: Vec<String> = crate::support::on_connection(stores.connection(), || query.get())
+            let key_ids: Vec<String> = crate::support::on_connection(stores.connection().as_deref(), || query.get())
                 .await?
                 .into_iter()
                 .map(|key| key.kid)
@@ -605,5 +666,117 @@ impl VerifyMac {
         mac: &str,
     ) -> Result<KeyInfo, SentinelError> {
         macs::verify_mac(stores, ring, key_id, message, mac).await
+    }
+}
+
+/// One rotation of a key ring at a time, across processes (PHP's `RingLock`). A rotation locks
+/// the rows of the ring's keys that could still sign; an empty ring has no rows to lock, so two
+/// first rotations could each store a key that signs. The lock is per ring, on the database that
+/// stores its keys, and needs no table of its own:
+///
+/// - PostgreSQL: a transaction-level advisory lock, the transaction's first statement after
+///   `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` (the root transaction only), released at
+///   commit or rollback. The key is the PHP twin's, so both twins exclude each other.
+/// - MySQL / MariaDB: a named lock (`GET_LOCK`), the PHP twin's name, taken as the transaction's
+///   first statement and released as its last. A pooled session can't hold it past the commit;
+///   until the commit the locking reads of the signers keep a racing rotation waiting.
+/// - SQLite: none needed: one writer at a time.
+mod ring_lock {
+    use laravel::db::{AnyConnection, Driver};
+
+    use crate::error::SentinelError;
+
+    /// The high half of every PostgreSQL advisory lock key Sentinel takes ("SENT").
+    const NAMESPACE: i64 = 0x5345_4E54;
+
+    /// Runs `work` in a transaction on `connection`, holding the ring's lock throughout.
+    pub(super) async fn transaction<T, F>(
+        connection: &AnyConnection,
+        ring: &str,
+        attempts: u32,
+        work: F,
+    ) -> Result<T, SentinelError>
+    where
+        F: AsyncFnOnce() -> Result<T, SentinelError> + Clone,
+    {
+        let driver = connection.driver();
+        let ring = ring.to_owned();
+        connection
+            .transaction_with_attempts(attempts, async move |tx| match driver {
+                Driver::Postgres => {
+                    if tx.level() == 1 {
+                        tx.query("set transaction isolation level read committed")
+                            .statement()
+                            .await?;
+                    }
+                    tx.query("select pg_advisory_xact_lock(cast($1 as bigint))")
+                        .bind(advisory_key(&ring))
+                        .statement()
+                        .await?;
+                    work().await.map_err(SentinelError::into_framework)
+                }
+                Driver::MySql | Driver::MariaDb => {
+                    let database: Option<String> = tx.query("select database()").scalar().await?;
+                    let name = lock_name(database.as_deref().unwrap_or_default(), &ring);
+                    let acquired: Option<i64> = tx
+                        .query("select get_lock(?, @@innodb_lock_wait_timeout)")
+                        .bind(name.as_str())
+                        .scalar()
+                        .await?;
+                    if acquired != Some(1) {
+                        return Err(SentinelError::RingBusy(ring.clone()).into_framework());
+                    }
+                    let outcome = work().await.map_err(SentinelError::into_framework);
+                    tx.query("select release_lock(?)")
+                        .bind(name.as_str())
+                        .statement()
+                        .await?;
+                    outcome
+                }
+                Driver::Sqlite => work().await.map_err(SentinelError::into_framework),
+            })
+            .await
+            .map_err(SentinelError::lift)
+    }
+
+    /// The ring's PostgreSQL advisory lock key: Sentinel's namespace over the ring's CRC-32 (a
+    /// collision only makes two rings wait for each other).
+    pub(crate) fn advisory_key(ring: &str) -> i64 {
+        (NAMESPACE << 32) | i64::from(crc32(ring.as_bytes()))
+    }
+
+    /// The ring's MySQL lock name: named locks are server-wide, so the database name keeps two
+    /// applications' rings of one name apart.
+    pub(crate) fn lock_name(database: &str, ring: &str) -> String {
+        format!("sentinel:keys:{}", crc32(format!("{database}\0{ring}").as_bytes()))
+    }
+
+    /// CRC-32 (IEEE), PHP's `crc32()`.
+    pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0_u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn keys_and_names_match_the_php_twin() {
+            assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+            // PHP: RingLock::advisoryKey('default') and RingLock's lock name for database `app`.
+            assert_eq!(advisory_key("default"), 6_000_288_205_039_861_983);
+            assert_eq!(lock_name("app", "default"), "sentinel:keys:2181390840");
+        }
     }
 }

@@ -474,8 +474,14 @@ pub struct SentinelConfig {
     #[env("SENTINEL_VERIFIED_REACTION", default = "abort")]
     pub verified_reaction: String,
 
+    /// PHP's `sentinel.acknowledgement.ability` (`SENTINEL_ACKNOWLEDGE_ABILITY`). Laravel Rust
+    /// has no string Gate abilities, so a set value fails the boot instead of being ignored:
+    /// bind an [`AcknowledgementPolicy`](crate::seals::AcknowledgementPolicy) instead.
+    #[env("SENTINEL_ACKNOWLEDGE_ABILITY")]
+    pub acknowledge_ability: Option<String>,
+
     /// The connection of the key, idempotency and nonce tables (`SENTINEL_DB_CONNECTION`;
-    /// none: the default connection).
+    /// none: the application's default connection).
     #[env("SENTINEL_DB_CONNECTION")]
     pub connection: Option<String>,
 
@@ -679,6 +685,33 @@ impl SentinelConfig {
             return Err(SentinelError::config(
                 "idempotency.ttl",
                 "must be a positive number of seconds",
+            ));
+        }
+        let method =
+            |value: &String| (1..=16).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_alphabetic());
+        if idempotency.methods.is_empty() || !idempotency.methods.iter().all(method) {
+            return Err(SentinelError::config(
+                "idempotency.methods",
+                "must be a non-empty list of HTTP methods",
+            ));
+        }
+        let header = |value: &String| {
+            (1..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        };
+        if !idempotency.replayed_headers.iter().all(header) {
+            return Err(SentinelError::config(
+                "idempotency.replayed_headers",
+                "must be a list of header names",
+            ));
+        }
+        if self
+            .acknowledge_ability
+            .as_deref()
+            .is_some_and(|ability| !ability.trim().is_empty())
+        {
+            return Err(SentinelError::config(
+                "acknowledgement.ability",
+                "can't be checked in Laravel Rust, which has no string Gate abilities: unset SENTINEL_ACKNOWLEDGE_ABILITY and bind an AcknowledgementPolicy (one that calls your policy's `can`)",
             ));
         }
         if self.nonce_ttl < 1 || !(22..=128).contains(&self.nonce_length) {

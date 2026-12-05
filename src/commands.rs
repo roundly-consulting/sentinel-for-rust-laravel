@@ -116,7 +116,7 @@ fn fail(console: &mut Console, error: SentinelError) -> laravel::Result<u8> {
 /// Checkpoint the ledger and publish the newest checkpoint to the anchors.
 #[command("sentinel:checkpoint")]
 pub async fn checkpoint(
-    /// Ledger entries per checkpoint (default: `SENTINEL_LEDGER_BATCH`).
+    /// Ledger entries per checkpoint (default: the `ledger_batch_size` setting).
     #[arg(long)]
     batch: Option<usize>,
     /// Connections to checkpoint (default: `ledger_connections`).

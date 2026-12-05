@@ -29,7 +29,7 @@ where
     F: AsyncFnOnce() -> Result<T, SentinelError> + Clone,
 {
     db::transaction_with_attempts(stores.config().transaction_attempts.max(1), async move |_| {
-        callback().await.map_err(laravel::Error::from)
+        callback().await.map_err(SentinelError::into_framework)
     })
     .await
     .map_err(SentinelError::lift)
@@ -420,19 +420,15 @@ impl PersistSealedModel {
             PersistOperation::Delete => Operation::Delete,
             PersistOperation::SoftDelete => Operation::SoftDelete,
         };
-        let slot = std::sync::Mutex::new(Some(write));
-        let slot = &slot;
-        transaction(stores, async || {
-            let write = slot.lock().ok().and_then(|mut slot| slot.take());
-            engine::persist::<M, _>(stores, id, operation, async move || match write {
-                Some(write) => write().await,
-                None => Err(SentinelError::CorruptRecord(
-                    "The sealed write ran out of attempts.".to_owned(),
-                )),
-            })
-            .await
+        // One attempt, as PHP's `Persister`: the host's write runs once and can't be re-run, so a
+        // deadlock surfaces as the database's own error instead of being retried.
+        db::transaction(async move |_| {
+            engine::persist::<M, _>(stores, id, operation, async move || write().await)
+                .await
+                .map_err(SentinelError::into_framework)
         })
         .await
+        .map_err(SentinelError::lift)
     }
 }
 

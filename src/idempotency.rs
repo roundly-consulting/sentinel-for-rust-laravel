@@ -135,7 +135,7 @@ impl ResponseSnapshot {
         let mut kept: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
         for (name, value) in headers {
             let name = name.as_str().to_ascii_lowercase();
-            if name == "set-cookie" || !replayed.contains(&name) {
+            if name == "set-cookie" || !replayed.iter().any(|kept| kept.eq_ignore_ascii_case(&name)) {
                 continue;
             }
             match kept.iter_mut().find(|(kept, _)| *kept == name) {
@@ -289,8 +289,8 @@ impl ResponseSnapshot {
     }
 }
 
-/// One idempotent request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One idempotent request. Its `Debug` redacts the claim token.
+#[derive(Clone, PartialEq, Eq)]
 pub struct IdempotentRequest {
     /// The key digest.
     pub key_digest: String,
@@ -304,6 +304,20 @@ pub struct IdempotentRequest {
     pub owner_token: Option<String>,
     /// Seconds the claim holds (the configured lock otherwise).
     pub lease: Option<i64>,
+}
+
+impl std::fmt::Debug for IdempotentRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IdempotentRequest")
+            .field("key_digest", &self.key_digest)
+            .field("scope", &self.scope)
+            .field("fingerprint", &self.fingerprint)
+            .field("ttl", &self.ttl)
+            .field("owner_token", &self.owner_token.as_ref().map(|_| "[redacted]"))
+            .field("lease", &self.lease)
+            .finish()
+    }
 }
 
 impl IdempotentRequest {
@@ -372,8 +386,8 @@ pub fn open_in(store: &str, payload: &str, request: &IdempotentRequest, encrypt:
     ResponseSnapshot::from_json(std::str::from_utf8(&plaintext).ok()?).ok()
 }
 
-/// What `begin` decided.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What `begin` decided. Its `Debug` redacts the claim token.
+#[derive(Clone, PartialEq, Eq)]
 pub struct IdempotencyDecision {
     /// The outcome.
     pub outcome: IdempotencyOutcome,
@@ -385,6 +399,19 @@ pub struct IdempotencyDecision {
     pub retry_after: Option<u64>,
     /// When the key was first seen.
     pub first_seen_at: Option<Timestamp>,
+}
+
+impl std::fmt::Debug for IdempotencyDecision {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IdempotencyDecision")
+            .field("outcome", &self.outcome)
+            .field("replay", &self.replay)
+            .field("owner_token", &self.owner_token.as_ref().map(|_| "[redacted]"))
+            .field("retry_after", &self.retry_after)
+            .field("first_seen_at", &self.first_seen_at)
+            .finish()
+    }
 }
 
 impl IdempotencyDecision {
@@ -753,7 +780,7 @@ impl DatabaseIdempotencyStore {
         Self {
             encrypt: config.idempotency.encrypt,
             lock_seconds: config.idempotency.lock_seconds,
-            connection: config.connection.clone().filter(|name| !name.trim().is_empty()),
+            connection: crate::support::key_connection(config.connection.as_deref()),
         }
     }
 }

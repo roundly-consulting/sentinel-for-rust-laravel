@@ -16,7 +16,7 @@ use crate::data::seals::{
 use crate::enums::{Algorithm, VerificationContext};
 use crate::error::SentinelError;
 use crate::http::components::Message;
-use crate::http::signatures::{SigningOptions, VerifiedSignature};
+use crate::http::signatures::{DeferredSignature, SigningOptions, VerifiedSignature};
 use crate::idempotency::{IdempotencyDecision, IdempotentCall, IdempotentRequest, IdempotentResult, ResponseSnapshot};
 use crate::macs::IssuedMac;
 use crate::nonces::IssuedNonce;
@@ -186,6 +186,17 @@ pub trait SentinelApi: Send + Sync {
         message: &Message,
         profile: Option<&str>,
     ) -> Result<VerifiedSignature, SentinelError>;
+
+    /// Verifies an incoming request's signature, leaving its nonce unrecorded until
+    /// [`commit_signature_nonce`](Self::commit_signature_nonce).
+    async fn verify_request_signature_deferred(
+        &self,
+        message: &Message,
+        profile: Option<&str>,
+    ) -> Result<DeferredSignature, SentinelError>;
+
+    /// Records a deferred signature's nonce, once.
+    async fn commit_signature_nonce(&self, deferred: &DeferredSignature) -> Result<VerifiedSignature, SentinelError>;
 
     /// Verifies a peer's signed response.
     async fn verify_response_signature(

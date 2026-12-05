@@ -24,7 +24,9 @@ use crate::actions::macs::{SignWithSecret, VerifyWithSecrets};
 use crate::actions::nonces::{ConsumeNonce, IssueNonce, RememberNonce};
 use crate::actions::prune::Prune;
 use crate::actions::seals::SealedWrite;
-use crate::actions::signatures::{SignRequest, VerifyRequestSignature, VerifyResponseSignature};
+use crate::actions::signatures::{
+    CommitSignatureNonce, SignRequest, VerifyRequestSignature, VerifyRequestSignatureDeferred, VerifyResponseSignature,
+};
 use crate::config::SentinelConfig;
 use crate::contract::SentinelApi;
 use crate::data::health::HealthReport;
@@ -37,7 +39,7 @@ use crate::data::seals::{
 use crate::enums::{Algorithm, VerificationContext};
 use crate::error::SentinelError;
 use crate::http::components::Message;
-use crate::http::signatures::{SigningOptions, VerifiedSignature};
+use crate::http::signatures::{DeferredSignature, SigningOptions, VerifiedSignature};
 use crate::idempotency::{IdempotencyDecision, IdempotentCall, IdempotentRequest, IdempotentResult, ResponseSnapshot};
 use crate::macs::IssuedMac;
 use crate::nonces::IssuedNonce;
@@ -308,6 +310,20 @@ impl SentinelApi for SentinelManager {
         profile: Option<&str>,
     ) -> Result<VerifiedSignature, SentinelError> {
         VerifyRequestSignature.execute(&Self::stores(), message, profile).await
+    }
+
+    async fn verify_request_signature_deferred(
+        &self,
+        message: &Message,
+        profile: Option<&str>,
+    ) -> Result<DeferredSignature, SentinelError> {
+        VerifyRequestSignatureDeferred
+            .execute(&Self::stores(), message, profile)
+            .await
+    }
+
+    async fn commit_signature_nonce(&self, deferred: &DeferredSignature) -> Result<VerifiedSignature, SentinelError> {
+        CommitSignatureNonce.execute(deferred).await
     }
 
     async fn verify_response_signature(

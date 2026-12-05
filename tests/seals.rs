@@ -590,3 +590,20 @@ async fn every_declared_type_seals_and_field_tags_name_the_change() -> laravel::
     assert!(saved.is_intact().await?);
     Ok(())
 }
+
+/// The PHP twin's `ShouldDispatchAfterCommit` events wait for the commit: a seal written in a
+/// transaction that rolls back never reaches a listener.
+#[laravel::test(app = common::sealing)]
+async fn seal_events_wait_for_the_commit() -> laravel::Result<()> {
+    let events = event::fake();
+    let rolled_back = db::transaction(async |_| {
+        invoice("INV-R", 1).await?;
+        Err::<(), laravel::Error>(laravel::Error::msg("roll back"))
+    })
+    .await;
+    assert!(rolled_back.is_err());
+    events.assert_not_dispatched::<ModelSealed>();
+    invoice("INV-C", 2).await?;
+    events.assert_dispatched_times::<ModelSealed>(1);
+    Ok(())
+}

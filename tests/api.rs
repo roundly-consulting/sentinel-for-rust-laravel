@@ -322,3 +322,70 @@ async fn claims_wait_expire_and_can_be_lost() -> laravel::Result<()> {
     assert_eq!(db::table("sentinel_idempotency_keys").count().await?, 0);
     Ok(())
 }
+
+/// Key material and bearer tokens never reach a `{:?}` (a log line, a tracing field, a failing
+/// assertion).
+#[laravel::test(app = common::sealing)]
+async fn debug_output_redacts_secrets() -> laravel::Result<()> {
+    let api = sentinel().await?;
+    let generated = api
+        .generate_key(GenerateKey::new("default", Algorithm::HmacSha512).for_config())
+        .await?;
+    let env = generated.env.clone().unwrap();
+    let secret = env
+        .split("base64:")
+        .nth(1)
+        .unwrap()
+        .split(['"', '\n'])
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(!format!("{generated:?}").contains(&secret), "{generated:?}");
+    let rotated = api.rotate_key(RotateKey::new("default")).await?;
+    let rotated_env = rotated.env.clone().unwrap();
+    let rotated_secret = rotated_env
+        .split("base64:")
+        .nth(1)
+        .unwrap()
+        .split(['"', '\n'])
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(!format!("{rotated:?}").contains(&rotated_secret), "{rotated:?}");
+    let import = ImportKey::new("default", "x", Algorithm::HmacSha256, common::SEAL_KEY);
+    assert!(!format!("{import:?}").contains(common::SEAL_KEY), "{import:?}");
+    let nonce = api.issue_nonce("reset", Some(600), None).await?;
+    assert!(!format!("{nonce:?}").contains(&nonce.value), "{nonce:?}");
+    let request = sentinel_for_rust_laravel::idempotency::IdempotentRequest {
+        key_digest: "digest".to_owned(),
+        scope: "ip:1".to_owned(),
+        fingerprint: "fp".to_owned(),
+        ttl: 60,
+        owner_token: Some("owner-token-secret".to_owned()),
+        lease: None,
+    };
+    assert!(!format!("{request:?}").contains("owner-token-secret"), "{request:?}");
+    Ok(())
+}
+
+/// A rotation is one transaction: when ending an old signer fails, the new key is not stored.
+#[laravel::test(app = database_ring)]
+async fn a_rotation_that_fails_part_way_stores_nothing() -> laravel::Result<()> {
+    let api = sentinel().await?;
+    api.generate_key(GenerateKey::new("http", Algorithm::Ed25519).key_id("http-one"))
+        .await?;
+    // The signer's envelope no longer opens, so ending its signing fails.
+    db::table("sentinel_keys")
+        .filter(db::col("kid").eq("http-one"))
+        .update(laravel::db::values! { envelope: "sentinel:aes-256-gcm:AAAA" })
+        .await?;
+    assert!(api.rotate_key(RotateKey::new("http")).await.is_err());
+    assert_eq!(
+        db::table("sentinel_keys")
+            .filter(db::col("ring").eq("http"))
+            .count()
+            .await?,
+        1
+    );
+    Ok(())
+}

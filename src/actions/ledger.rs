@@ -9,7 +9,7 @@ use crate::stores::KeyStores;
 pub struct CreateCheckpoint;
 
 impl CreateCheckpoint {
-    /// One batch of at most `batch_size` entries (`SENTINEL_LEDGER_BATCH` otherwise); `None` when
+    /// One batch of at most `batch_size` entries (the `ledger_batch_size` setting otherwise, 1000 by default); `None` when
     /// nothing is pending.
     ///
     /// # Errors

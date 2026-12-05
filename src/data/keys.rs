@@ -87,8 +87,8 @@ impl GenerateKey {
     }
 }
 
-/// A generated key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// A generated key. Its `Debug` redacts the environment lines (they hold the secret).
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct GeneratedKey {
     /// The key.
     pub key: KeyInfo,
@@ -99,8 +99,8 @@ pub struct GeneratedKey {
     pub public: Option<String>,
 }
 
-/// Import a key (a partner's public key, or a shared secret).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Import a key (a partner's public key, or a shared secret). Its `Debug` redacts the material.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ImportKey {
     /// The ring.
     pub ring: String,
@@ -215,8 +215,8 @@ impl RotateKey {
     }
 }
 
-/// A rotation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// A rotation. Its `Debug` redacts the environment lines (they hold the secret).
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct RotationResult {
     /// The new signing key.
     pub current: KeyInfo,
@@ -256,5 +256,49 @@ impl RevokeKey {
     pub fn actor(mut self, actor: ModelRef) -> Self {
         self.actor = Some(actor);
         self
+    }
+}
+
+/// `[redacted]` in place of a secret that is set.
+fn redacted(value: Option<&String>) -> Option<&'static str> {
+    value.map(|_| "[redacted]")
+}
+
+impl std::fmt::Debug for GeneratedKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GeneratedKey")
+            .field("key", &self.key)
+            .field("env", &redacted(self.env.as_ref()))
+            .field("public", &self.public)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ImportKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImportKey")
+            .field("ring", &self.ring)
+            .field("key_id", &self.key_id)
+            .field("algorithm", &self.algorithm)
+            .field("material", &"[redacted]")
+            .field("signing", &self.signing)
+            .field("activates_at", &self.activates_at)
+            .field("owner", &self.owner)
+            .field("label", &self.label)
+            .field("actor", &self.actor)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RotationResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RotationResult")
+            .field("current", &self.current)
+            .field("previous", &self.previous)
+            .field("env", &redacted(self.env.as_ref()))
+            .finish()
     }
 }

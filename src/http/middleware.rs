@@ -35,7 +35,9 @@ impl Profile {
 }
 
 /// The scope an idempotency key belongs to, set by the host's auth middleware
-/// (`user:<guard>:<id>`). Without it the scope is the verified signature's key, else the IP.
+/// (`user:<guard>:<id>`). Without it the scope is the verified signature's key, else the IP; a
+/// request with a logged-in user but no scope is refused (`IdempotencyScopeMissing`), since
+/// Sentinel can't read a user whose type it doesn't know and the IP would mix users' keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdempotencyScope(pub String);
 
@@ -153,10 +155,19 @@ pub fn verified_signature(request: &Request) -> Option<&VerifiedSignature> {
     request.extension::<VerifiedSignature>()
 }
 
-fn scope(request: &Request) -> String {
+async fn scope(request: &Request) -> Result<String, SentinelError> {
     if let Some(scope) = request.extension::<IdempotencyScope>() {
-        return scope.0.clone();
+        return Ok(scope.0.clone());
     }
+    // PHP scopes a logged-in user as `user:<guard>:<id>` on its own; here only the host knows the
+    // user's type, so a user without the host's scope fails closed instead of sharing the IP's.
+    if request.authenticated().await.map_err(SentinelError::lift)? {
+        return Err(SentinelError::IdempotencyScopeMissing);
+    }
+    Ok(scope_of_guest(request))
+}
+
+fn scope_of_guest(request: &Request) -> String {
     if let Some(signature) = request.extension::<VerifiedSignature>() {
         return format!("sig:{}:{}", signature.ring, signature.key_id);
     }
@@ -231,7 +242,12 @@ async fn snapshot(config: &SentinelConfig, response: Response) -> (Response, Res
 pub async fn ensure_idempotency(request: Request, next: Next, mode: Idempotency) -> laravel::Result<Response> {
     let config = SentinelConfig::current();
     let method = request.method().as_str().to_ascii_uppercase();
-    if !config.idempotency.methods.contains(&method) {
+    if !config
+        .idempotency
+        .methods
+        .iter()
+        .any(|guarded| guarded.eq_ignore_ascii_case(&method))
+    {
         return Ok(next.run(request).await);
     }
     let ttl = match mode.ttl {
@@ -269,7 +285,7 @@ pub async fn ensure_idempotency(request: Request, next: Next, mode: Idempotency)
             return reject(&config, &method, &route, error).await;
         }
     };
-    let scope = scope(&request);
+    let scope = scope(&request).await?;
     let (request, body, unavailable) = buffer(request).await;
     if unavailable {
         let error = SentinelError::Idempotency {

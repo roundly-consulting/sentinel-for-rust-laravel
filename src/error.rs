@@ -87,6 +87,28 @@ pub enum SentinelError {
     #[error("Key ring [{0}] has no database driver to write keys to; its keys are managed in the environment.")]
     #[status(422)]
     ReadOnlyRing(String),
+    /// The ring signs with a custom driver's key, which only that key store can rotate.
+    #[error(
+        "Key ring [{ring}] signs with a key from the custom driver [{driver}]; Sentinel cannot rotate it \u{2014} rotate it in that key store."
+    )]
+    #[status(422)]
+    CustomKeyDriver {
+        /// The ring.
+        ring: String,
+        /// The driver (`(invalid)` when it isn't a plain name).
+        driver: String,
+    },
+    /// `ensure_idempotency` saw a logged-in user but no [`IdempotencyScope`](crate::http::middleware::IdempotencyScope):
+    /// the user's keys would share the IP's scope, so the request is refused.
+    #[error(
+        "The request has a logged-in user but no IdempotencyScope; set one in your auth middleware (IdempotencyScope::user(guard, id))."
+    )]
+    #[status(500)]
+    IdempotencyScopeMissing,
+    /// Another rotation of the ring holds its lock (MySQL's named lock timed out).
+    #[error("Another rotation of key ring [{0}] is still running; retry once it has finished.")]
+    #[status(409)]
+    RingBusy(String),
     /// The key id is taken.
     #[error("Key ring [{ring}] already has a key [{key_id}].")]
     #[status(422)]
@@ -331,6 +353,18 @@ impl SentinelError {
             ring: ring.to_owned(),
             key_id: key_id.to_owned(),
             message,
+        }
+    }
+
+    /// This error as a framework error for a transaction callback: a wrapped framework error is
+    /// unwrapped, so the transaction still sees a deadlock or serialization failure and retries
+    /// it ([`lift`](Self::lift) wraps it again).
+    pub(crate) fn into_framework(self) -> laravel::Error {
+        match self {
+            Self::Framework(error) => {
+                Arc::try_unwrap(error).unwrap_or_else(|shared| laravel::Error::from(Self::Framework(shared)))
+            }
+            other => laravel::Error::from(other),
         }
     }
 

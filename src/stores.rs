@@ -233,6 +233,12 @@ impl KeyStores {
     ///
     /// No active key with signing material.
     pub async fn signing_key(&self, ring: &str) -> Result<SealingKey, SentinelError> {
+        self.signing_key_from(ring).await.map(|(key, _)| key)
+    }
+
+    /// [`signing_key`](Self::signing_key), with the driver that holds it (`config`, `database` or
+    /// a custom store's name).
+    pub(crate) async fn signing_key_from(&self, ring: &str) -> Result<(SealingKey, String), SentinelError> {
         let config = self.config.ring(ring)?;
         let revoked = self.config.revoked_keys();
         for driver in Self::drivers(config) {
@@ -259,7 +265,7 @@ impl KeyStores {
             if let Some(key) = candidate
                 && !revoked.contains(&format!("{}:{}", key.ring, key.key_id))
             {
-                return Ok(key);
+                return Ok((key, driver.to_owned()));
             }
         }
         Err(SentinelError::NoSigningKey(ring.to_owned()))
@@ -354,14 +360,14 @@ impl KeyStores {
         Ok(key)
     }
 
-    /// The connection of the key table (`None`: the default one).
-    pub(crate) fn connection(&self) -> Option<&str> {
-        self.config.connection.as_deref().filter(|name| !name.trim().is_empty())
+    /// The connection of the key table: `SENTINEL_DB_CONNECTION`, or the application's default.
+    pub(crate) fn connection(&self) -> Option<String> {
+        crate::support::key_connection(self.config.connection.as_deref())
     }
 
     async fn database_find(&self, ring: &str, key_id: &str) -> Result<Option<SealingKey>, SentinelError> {
         let query = Key::query().filter(Key::ring.eq(ring)).filter(Key::kid.eq(key_id));
-        let row = on_connection(self.connection(), || query.first()).await?;
+        let row = on_connection(self.connection().as_deref(), || query.first()).await?;
         Ok(match row {
             Some(row) => self.open(&row).await,
             None => None,
@@ -374,7 +380,7 @@ impl KeyStores {
             .filter(Key::status.eq(KeyStatus::Active))
             .order_by(Key::activates_at.desc())
             .order_by(Key::id.desc());
-        let rows = on_connection(self.connection(), || query.get()).await?;
+        let rows = on_connection(self.connection().as_deref(), || query.get()).await?;
         for row in rows {
             if let Some(key) = self.open(&row).await
                 && key.can_sign()
@@ -390,7 +396,7 @@ impl KeyStores {
             .filter(Key::ring.eq(ring))
             .order_by(Key::activates_at.asc())
             .order_by(Key::id.asc());
-        let rows = on_connection(self.connection(), || query.get()).await?;
+        let rows = on_connection(self.connection().as_deref(), || query.get()).await?;
         let mut keys = Vec::with_capacity(rows.len());
         for row in rows {
             if let Some(key) = self.open(&row).await {
@@ -419,7 +425,7 @@ impl KeyStores {
         let sealed = envelope::seal(&data)?;
         let (owner_type, owner_id) = owner_columns(data.owner.as_deref())?;
         let now = clock::now();
-        let inserted = on_connection(self.connection(), || {
+        let inserted = on_connection(self.connection().as_deref(), || {
             laravel::db::table("sentinel_keys").insert(values! {
                 ring: data.ring.as_str(),
                 kid: data.key_id.as_str(),
@@ -474,7 +480,7 @@ impl KeyStores {
         let (ring_name, kid) = (ring.to_owned(), key_id.to_owned());
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<SentinelError>));
         let kept = std::sync::Arc::clone(&slot);
-        let outcome = on_connection(self.connection(), || {
+        let outcome = on_connection(self.connection().as_deref(), || {
             laravel::db::transaction(async move |_| {
                 let result = async {
                     let row = Key::query()
@@ -544,7 +550,7 @@ impl KeyStores {
     ///
     /// An unknown key or a database failure.
     pub(crate) async fn reseal(&self, ring: &str, key_id: &str, dry_run: bool) -> Result<KeyReseal, SentinelError> {
-        on_connection(self.connection(), || self.reseal_on(ring, key_id, dry_run)).await
+        on_connection(self.connection().as_deref(), || self.reseal_on(ring, key_id, dry_run)).await
     }
 
     async fn reseal_on(&self, ring: &str, key_id: &str, dry_run: bool) -> Result<KeyReseal, SentinelError> {

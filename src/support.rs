@@ -74,6 +74,15 @@ pub mod identifiers {
         )
     }
 
+    /// `^[A-Za-z0-9._-]{1,64}$`: a driver name safe to show in a message.
+    pub fn is_driver_name(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    }
+
     /// `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`
     pub fn is_key_id(value: &str) -> bool {
         matches(
@@ -195,13 +204,26 @@ pub(crate) async fn probe(query: laravel::db::Builder) -> bool {
         .is_ok()
 }
 
-/// The connection of the key, idempotency and nonce tables (`None`: the default one).
+/// The connection of the key, idempotency and nonce tables.
 pub(crate) fn tables_connection() -> Option<String> {
-    laravel::config()
-        .section::<crate::config::SentinelConfig>()
-        .connection
-        .clone()
-        .filter(|name| !name.trim().is_empty())
+    key_connection(
+        laravel::config()
+            .section::<crate::config::SentinelConfig>()
+            .connection
+            .as_deref(),
+    )
+}
+
+/// The connection of the key, idempotency and nonce tables: `configured`
+/// (`SENTINEL_DB_CONNECTION`), or the application's configured default connection (PHP:
+/// `Settings::keyConnection() ?? default`). Never the ambient default a model's or ledger's
+/// connection scope sets, so a model on another connection still reads Sentinel's keys. `None`
+/// only outside an application.
+pub(crate) fn key_connection(configured: Option<&str>) -> Option<String> {
+    match configured.filter(|name| !name.trim().is_empty()) {
+        Some(name) => Some(name.to_owned()),
+        None => laravel::context::Context::current().map(|_| laravel::config().database.default.clone()),
+    }
 }
 
 /// PHP's `json_encode($value, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)`: members in the given
