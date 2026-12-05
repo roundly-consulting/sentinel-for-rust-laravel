@@ -41,7 +41,15 @@ impl ServiceProvider for SentinelServiceProvider {
 
     #[allow(unknown_lints, clippy::unused_async_trait_impl)] // the trait's signature (a newer clippy lint)
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        app.config().section::<SentinelConfig>().validate()?;
+        let config = app.config().section::<SentinelConfig>();
+        config.validate()?;
+        // A cache store without atomic locks would break the guarantees: refuse it up front.
+        if config.idempotency_store.trim() == "cache" {
+            crate::idempotency::CacheIdempotencyStore::new(config)?;
+        }
+        if config.nonce_store.trim() == "cache" {
+            crate::nonces::CacheNonceStore::new(config)?;
+        }
         Ok(())
     }
 }

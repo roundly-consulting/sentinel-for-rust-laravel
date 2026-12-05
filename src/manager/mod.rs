@@ -11,6 +11,7 @@ use laravel::time::Timestamp;
 use package_toolkit_for_rust_laravel::async_trait;
 use package_toolkit_for_rust_laravel::reference::ModelRef;
 
+use crate::actions::health::CheckInstallation;
 use crate::actions::idempotency::{
     BeginIdempotentRequest, CompleteIdempotentRequest, ForgetIdempotencyKey, JsonCallback, ReleaseIdempotentRequest,
     RunIdempotent,
@@ -26,6 +27,7 @@ use crate::actions::seals::SealedWrite;
 use crate::actions::signatures::{SignRequest, VerifyRequestSignature, VerifyResponseSignature};
 use crate::config::SentinelConfig;
 use crate::contract::SentinelApi;
+use crate::data::health::HealthReport;
 use crate::data::keys as keys_input;
 use crate::data::keys::{GeneratedKey, RotationResult};
 use crate::data::seals::{
@@ -98,8 +100,49 @@ impl SentinelApi for SentinelManager {
     async fn verify_all(&self, model: &ModelRef) -> Result<VerificationReport, SentinelError> {
         let (ops, id) = Self::target(model)?;
         Ok(VerificationReport {
-            results: (ops.verify_all)(Self::stores(), id).await?,
+            results: (ops.verify_all)(Self::stores(), id, VerificationContext::Api).await?,
         })
+    }
+
+    async fn verify_in(
+        &self,
+        context: VerificationContext,
+        model: &ModelRef,
+        seal: Option<&str>,
+    ) -> Result<VerificationResult, SentinelError> {
+        let (ops, id) = Self::target(model)?;
+        (ops.verify)(Self::stores(), id, seal.map(str::to_owned), context).await
+    }
+
+    async fn verify_all_in(
+        &self,
+        context: VerificationContext,
+        model: &ModelRef,
+    ) -> Result<VerificationReport, SentinelError> {
+        let (ops, id) = Self::target(model)?;
+        Ok(VerificationReport {
+            results: (ops.verify_all)(Self::stores(), id, context).await?,
+        })
+    }
+
+    async fn retrieved(&self, model: &ModelRef) -> Result<(), SentinelError> {
+        // VerifyRetrievedModel runs through the registered model's operations.
+        let (ops, id) = Self::target(model)?;
+        (ops.retrieved)(Self::stores(), id).await.map(|_| ())
+    }
+
+    async fn inspect_values(
+        &self,
+        model: &ModelRef,
+        seal: Option<&str>,
+    ) -> Result<Option<Vec<(String, String)>>, SentinelError> {
+        // InspectModel runs through the registered model's operations.
+        let (ops, id) = Self::target(model)?;
+        (ops.values)(Self::stores(), id, seal.map(str::to_owned)).await
+    }
+
+    async fn check(&self) -> Result<HealthReport, SentinelError> {
+        Ok(CheckInstallation.execute(&Self::stores()).await)
     }
 
     async fn verify_many(&self, models: &[ModelRef], seal: Option<&str>) -> Result<VerificationReport, SentinelError> {

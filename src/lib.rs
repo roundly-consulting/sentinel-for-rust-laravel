@@ -27,6 +27,7 @@ mod commands;
 mod config;
 mod contract;
 pub mod data;
+pub mod drivers;
 pub mod enums;
 mod error;
 pub mod events;
@@ -48,13 +49,14 @@ mod traits;
 
 pub use config::{Flag, IdempotencyConfig, Outbound, Profiles, RingConfig, Rings, SentinelConfig, SignatureProfile};
 pub use contract::SentinelApi;
+pub use drivers::Drivers;
 pub use error::{CanonicalError, SentinelError};
 pub use fake::{Call, SentinelFake};
 pub use manager::SentinelManager;
 pub use manager::sealables::register;
 pub use provider::SentinelServiceProvider;
 pub use seals::{SealDefinition, Sealable, Seals};
-pub use traits::{HasSeals, create, delete, reference, save, sentinel};
+pub use traits::{HasSeals, create, delete, reference, retrieve, save, sentinel, trash};
 
 /// The translation namespace: `sentinel::messages.tampered`.
 pub const NAMESPACE: &str = "sentinel";

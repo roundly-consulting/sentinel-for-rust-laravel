@@ -7,12 +7,13 @@ use package_toolkit_for_rust_laravel::reference::ModelRef;
 
 use crate::actions::idempotency::JsonCallback;
 use crate::actions::seals::SealedWrite;
+use crate::data::health::HealthReport;
 use crate::data::keys::{GenerateKey, GeneratedKey, ImportKey, RevokeKey, RotateKey, RotationResult};
 use crate::data::seals::{
     AcknowledgeTampering, BaselineOptions, PersistOperation, PruneOptions, PruneResult, ResealOptions, ResealReport,
     ScanOptions, ScanReport, SealRequest, VerificationReport,
 };
-use crate::enums::Algorithm;
+use crate::enums::{Algorithm, VerificationContext};
 use crate::error::SentinelError;
 use crate::http::components::Message;
 use crate::http::signatures::{SigningOptions, VerifiedSignature};
@@ -40,6 +41,36 @@ pub trait SentinelApi: Send + Sync {
 
     /// Verifies every seal of a model.
     async fn verify_all(&self, model: &ModelRef) -> Result<VerificationReport, SentinelError>;
+
+    /// Verifies one seal in a verification context (PHP's `verifyIn`).
+    async fn verify_in(
+        &self,
+        context: VerificationContext,
+        model: &ModelRef,
+        seal: Option<&str>,
+    ) -> Result<VerificationResult, SentinelError>;
+
+    /// Verifies every seal in a verification context (PHP's `verifyManyIn` for one model).
+    async fn verify_all_in(
+        &self,
+        context: VerificationContext,
+        model: &ModelRef,
+    ) -> Result<VerificationReport, SentinelError>;
+
+    /// Verifies a loaded model's `verify_on_retrieve` seals: reports one that isn't intact and
+    /// fails with `TamperedModel` under the `throw` reaction.
+    async fn retrieved(&self, model: &ModelRef) -> Result<(), SentinelError>;
+
+    /// The canonical value of every field a seal covers (`None`: no such row), for
+    /// `sentinel:inspect --show-values`.
+    async fn inspect_values(
+        &self,
+        model: &ModelRef,
+        seal: Option<&str>,
+    ) -> Result<Option<Vec<(String, String)>>, SentinelError>;
+
+    /// Checks the installation (`sentinel:check`).
+    async fn check(&self) -> Result<HealthReport, SentinelError>;
 
     /// Verifies one seal of several models.
     async fn verify_many(&self, models: &[ModelRef], seal: Option<&str>) -> Result<VerificationReport, SentinelError>;

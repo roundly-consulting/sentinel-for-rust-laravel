@@ -8,7 +8,7 @@ use package_toolkit_for_rust_laravel::reference::ModelRef;
 use crate::config::SentinelConfig;
 use crate::data::keys::{GenerateKey, ImportKey, RevokeKey, RotateKey};
 use crate::data::seals::{BaselineOptions, PruneOptions, ResealOptions, ScanOptions};
-use crate::enums::{Algorithm, VerificationStatus};
+use crate::enums::{Algorithm, HealthStatus, VerificationContext, VerificationStatus};
 use crate::error::SentinelError;
 use crate::seals::ledger::{AnchorPayload, LedgerVerifyOptions};
 use crate::stores::ResealOutcome;
@@ -62,8 +62,28 @@ pub async fn checkpoint(
     /// Ledger entries per checkpoint (default: `SENTINEL_LEDGER_BATCH`).
     #[arg(long)]
     batch: Option<usize>,
+    /// Connections to checkpoint (default: `ledger_connections`).
+    #[arg(long)]
+    connection: Vec<String>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
+    let connections: Vec<Option<String>> = if connection.is_empty() {
+        SentinelConfig::current().ledger_connections
+    } else {
+        connection.into_iter().map(Some).collect()
+    };
+    let mut code = 0;
+    for connection in connections {
+        let connection = connection.filter(|name| !name.trim().is_empty());
+        let console = &mut *console;
+        code = code.max(
+            crate::support::on_connection(connection.as_deref(), move || checkpoint_connection(batch, console)).await?,
+        );
+    }
+    Ok(code)
+}
+
+async fn checkpoint_connection(batch: Option<usize>, console: &mut Console) -> laravel::Result<u8> {
     let api = sentinel().await?;
     let name = crate::seals::ledger::connection_name();
     let mut made = 0;
@@ -684,4 +704,280 @@ pub async fn seal_missing(
         ));
     }
     Ok(u8::from(report.failed > 0))
+}
+
+/// Check the Sentinel installation: keys, tables, models, anchors, schedule.
+#[command("sentinel:check")]
+pub async fn check(
+    /// Print the report as JSON.
+    #[arg(long)]
+    json: bool,
+    /// Warnings fail the run too.
+    #[arg(long)]
+    strict: bool,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let report = match sentinel().await?.check().await {
+        Ok(report) => report,
+        Err(error) => return fail(console, error),
+    };
+    let failed = report.failed() || (strict && !report.warnings().is_empty());
+    if json {
+        console.line(report.to_json(strict));
+        return Ok(u8::from(failed));
+    }
+    for check in &report.checks {
+        let mark = match check.status {
+            HealthStatus::Ok => "✔",
+            HealthStatus::Warning => "!",
+            HealthStatus::Failure => "✘",
+        };
+        console.line(format!("{mark} {}  {}", check.name, check.message));
+    }
+    console.new_line();
+    if report.failed() {
+        console.error("Sentinel is not set up correctly.");
+    } else if report.warnings().is_empty() {
+        console.info("Sentinel is set up correctly.");
+    } else {
+        console.warn("Sentinel works, with warnings.");
+    }
+    Ok(u8::from(failed))
+}
+
+/// The model the next steps of `sentinel:install` show.
+const SNIPPET: &[&str] = &[
+    "use laravel::prelude::*;",
+    "use sentinel_for_rust_laravel::{Sealable, Seals};",
+    "",
+    "#[model]",
+    "pub struct Invoice { /* … */ }",
+    "",
+    "impl Sealable for Invoice {",
+    "    fn seals(seals: &mut Seals<Self>) {",
+    "        seals.seal(\"financial\").attributes(&[\"customer_id\", \"currency\", \"amount\", \"status\"]);",
+    "    }",
+    "}",
+];
+
+/// Install Sentinel: show the key types, generate a key, print the next steps.
+#[command("sentinel:install")]
+pub async fn install(console: &mut Console) -> laravel::Result<u8> {
+    // The migrations ship with the crate (SENTINEL_RUN_MIGRATIONS): there is nothing to publish.
+    let config = SentinelConfig::current();
+    console.line(format!("key_type (sealed models)  {}", config.key_type));
+    console.line(format!(
+        "actor_key_type (actors, key owners)  {}",
+        config.actor_key_type
+    ));
+    console.warn("Both must be bigint: the Rust twin seals integer-keyed models only.");
+    console.new_line();
+    let code = install_key(&config, console).await?;
+    console.new_line();
+    console.info("Next steps");
+    console.line("  1. laravel migrate");
+    console.line("  2. Seal a model:");
+    console.new_line();
+    for line in SNIPPET {
+        console.line(if line.is_empty() {
+            String::new()
+        } else {
+            format!("     {line}")
+        });
+    }
+    console.new_line();
+    console.line("  3. laravel sentinel:seal-missing invoice --reason=\"Initial baseline\"");
+    console.line("  4. laravel sentinel:check");
+    Ok(code)
+}
+
+/// Generates the default ring's key when it has none, with the ring's own algorithm: environment
+/// lines for a config ring, a hint for a database ring (its table may not exist yet).
+async fn install_key(config: &SentinelConfig, console: &mut Console) -> laravel::Result<u8> {
+    let ring = config.default_ring.clone();
+    let settings = match config.validate().and_then(|()| config.ring(&ring).cloned()) {
+        Ok(settings) => settings,
+        Err(error) => {
+            console.warn(format!("The key configuration is not valid yet: {error}"));
+            return Ok(0);
+        }
+    };
+    if settings.driver == "database" {
+        console.warn("After migrating, generate the default ring's key: laravel sentinel:key:generate --database");
+        return Ok(0);
+    }
+    match crate::stores::KeyStores::new(config.clone()).signing_key(&ring).await {
+        Ok(_) => {
+            console.info(format!("The default ring [{ring}] already has a signing key."));
+            return Ok(0);
+        }
+        Err(SentinelError::NoSigningKey(_)) => {}
+        Err(_) => {
+            console.warn("After migrating, generate the default ring's key: laravel sentinel:key:generate");
+            return Ok(0);
+        }
+    }
+    console.info(format!(
+        "A key for the default ring [{ring}] — add these lines to your environment:"
+    ));
+    let request = GenerateKey::new(ring.as_str(), settings.algorithm).for_config();
+    match sentinel().await?.generate_key(request).await {
+        Ok(key) => {
+            console.warn("Treat these lines as secrets: add them to the environment — never commit or log them.");
+            for line in key.env.as_deref().unwrap_or_default().lines() {
+                console.line(line);
+            }
+            Ok(0)
+        }
+        Err(error) => fail(console, error),
+    }
+}
+
+/// One ledger line of `sentinel:inspect` (PHP's `InspectCommand::history`).
+fn history(entry: &crate::seals::ledger::LedgerRecord) -> String {
+    let event = entry.event.map_or("unknown", |event| event.as_str());
+    let was = entry
+        .previous_status
+        .map_or_else(String::new, |status| format!("  was {status}"));
+    let reason = entry
+        .reason
+        .as_ref()
+        .map_or_else(String::new, |reason| format!("  reason: {reason}"));
+    format!(
+        "  v{}  {event}  {}  {}:{}{was}{reason}",
+        entry.version,
+        iso(Some(entry.occurred_at)),
+        entry.ring,
+        entry.key_id
+    )
+}
+
+fn iso(at: Option<Timestamp>) -> String {
+    at.map_or_else(|| "—".to_owned(), crate::support::clock::iso)
+}
+
+/// Inspect the seals of one row.
+#[command("sentinel:inspect")]
+pub async fn inspect(
+    /// The model's morph type.
+    model: String,
+    /// The row's key.
+    id: String,
+    /// Only this seal.
+    #[arg(long)]
+    seal: Option<String>,
+    /// Print the canonical values (DANGEROUS: may print personal data).
+    #[arg(long)]
+    show_values: bool,
+    /// Check that every sealed column exists.
+    #[arg(long)]
+    check_schema: bool,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    match inspect_row(&model, &id, text(seal), show_values, check_schema, console).await {
+        Ok(intact) => Ok(u8::from(!intact)),
+        Err(SentinelError::Framework(error)) => Err(laravel::Error::msg(error.to_string())),
+        Err(error) => {
+            console.error(error.to_string());
+            Ok(2)
+        }
+    }
+}
+
+async fn inspect_row(
+    model: &str,
+    id: &str,
+    seal: Option<String>,
+    show_values: bool,
+    check_schema: bool,
+    console: &mut Console,
+) -> Result<bool, SentinelError> {
+    let ops = crate::manager::sealables::require(model)?;
+    let config = SentinelConfig::current();
+    let inspection = (ops.inspect)(&config)?;
+    let Ok(key) = id.parse::<i64>() else {
+        console.error(format!("[{model}] has no row [{id}]."));
+        return Ok(false);
+    };
+    let api = sentinel().await?;
+    let target = ModelRef::new(model, key);
+    if !(ops.exists)(key).await? {
+        console.error(format!("[{model}] has no row [{id}]."));
+        return Ok(false);
+    }
+    let names: Vec<String> = match seal {
+        Some(seal) => {
+            if !inspection.seals.iter().any(|known| known.name == seal) {
+                return Err(SentinelError::InvalidSealDefinition(format!(
+                    "[{model}] declares no seal [{seal}]."
+                )));
+            }
+            vec![seal]
+        }
+        None => inspection.seals.iter().map(|seal| seal.name.clone()).collect(),
+    };
+    let mut intact = true;
+    for name in names {
+        let Some(seal) = inspection.seals.iter().find(|seal| seal.name == name) else {
+            continue;
+        };
+        console.new_line();
+        console.info(format!("Seal [{name}] of [{model}:{key}]"));
+        if check_schema {
+            let schema = if seal.missing_columns.is_empty() {
+                "every sealed column exists".to_owned()
+            } else {
+                format!("MISSING: {}", seal.missing_columns.join(", "))
+            };
+            console.line(format!("Schema  {schema}"));
+        }
+        let record = api.current_seal(&target, Some(&name)).await?;
+        let result = api
+            .verify_in(VerificationContext::Command, &target, Some(&name))
+            .await?;
+        let reason = result
+            .reason
+            .as_ref()
+            .map_or_else(String::new, |reason| format!(" ({reason})"));
+        console.line(format!("Status  {}{reason}", result.status));
+        let changed = match &result.changed_attributes {
+            None => "unknown".to_owned(),
+            Some(changed) if changed.is_empty() => "none".to_owned(),
+            Some(changed) => changed.join(", "),
+        };
+        console.line(format!("Changed attributes  {changed}"));
+        let stored = record.map_or_else(
+            || "none".to_owned(),
+            |record| {
+                format!(
+                    "v{} · {}:{} · {} · {}",
+                    record.version,
+                    record.ring,
+                    record.key_id,
+                    record.algorithm,
+                    iso(Some(record.sealed_at))
+                )
+            },
+        );
+        console.line(format!("Stored seal  {stored}"));
+        console.line(format!(
+            "Ring / algorithms  {} · {}",
+            seal.ring,
+            seal.algorithms.join(", ")
+        ));
+        console.line(format!("Manifest  {}", seal.manifest.join(", ")));
+        if show_values {
+            console.warn("Printing canonical values — they may contain personal data.");
+            for (field, value) in api.inspect_values(&target, Some(&name)).await?.unwrap_or_default() {
+                console.line(format!("{field}  {value}"));
+            }
+        } else {
+            console.line("Values  redacted (--show-values prints them)");
+        }
+        for entry in api.ledger_history(&target, Some(&name), 10).await? {
+            console.line(history(&entry));
+        }
+        intact &= result.is_intact();
+    }
+    Ok(intact)
 }

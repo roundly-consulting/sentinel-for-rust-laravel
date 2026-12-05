@@ -9,8 +9,8 @@ use std::sync::{LazyLock, RwLock};
 use laravel::container::Inject;
 
 use crate::actions::seals::{
-    AcknowledgeTampering, PersistSealedModel, ReadLedgerHistory, ResealModels, ScanSeals, SealMissing, SealModel,
-    SealedWrite, UnsealModel, VerifyModel,
+    AcknowledgeTampering, InspectModel, PersistSealedModel, ReadLedgerHistory, ResealModels, ScanSeals, SealMissing,
+    SealModel, SealedWrite, UnsealModel, VerifyModel, VerifyRetrievedModel,
 };
 use crate::config::SentinelConfig;
 use crate::data::seals::{
@@ -25,6 +25,27 @@ use crate::seals::{
 };
 use crate::stores::KeyStores;
 
+/// What the health check and `sentinel:inspect` read off a model type.
+pub(crate) struct Inspection {
+    pub rings: Vec<String>,
+    pub missing_columns: Vec<String>,
+    pub connection: Option<&'static str>,
+    /// Per seal: name, ring, algorithms, manifest (`name:tag`), its own missing columns.
+    pub seals: Vec<InspectedSeal>,
+}
+
+/// One seal as `sentinel:inspect` shows it.
+pub(crate) struct InspectedSeal {
+    pub name: String,
+    pub ring: String,
+    pub algorithms: Vec<String>,
+    pub manifest: Vec<String>,
+    pub missing_columns: Vec<String>,
+}
+
+/// `("field (tag)", value)` pairs.
+pub(crate) type Values = Vec<(String, String)>;
+
 pub(crate) type Fut<T> = Pin<Box<dyn Future<Output = Result<T, SentinelError>> + Send>>;
 pub(crate) type Policy = Option<Inject<dyn AcknowledgementPolicy>>;
 
@@ -33,7 +54,10 @@ pub(crate) type Policy = Option<Inject<dyn AcknowledgementPolicy>>;
 pub(crate) struct Ops {
     pub seal: fn(KeyStores, i64, SealRequest) -> Fut<SealResult>,
     pub verify: fn(KeyStores, i64, Option<String>, VerificationContext) -> Fut<VerificationResult>,
-    pub verify_all: fn(KeyStores, i64) -> Fut<Vec<VerificationResult>>,
+    pub verify_all: fn(KeyStores, i64, VerificationContext) -> Fut<Vec<VerificationResult>>,
+    pub retrieved: fn(KeyStores, i64) -> Fut<Vec<VerificationResult>>,
+    pub inspect: fn(&SentinelConfig) -> Result<Inspection, SentinelError>,
+    pub values: fn(KeyStores, i64, Option<String>) -> Fut<Option<Values>>,
     pub acknowledge: fn(KeyStores, Policy, i64, AcknowledgeInput) -> Fut<AcknowledgementResult>,
     pub unseal: fn(KeyStores, Policy, i64, AcknowledgeInput) -> Fut<bool>,
     pub persist: fn(KeyStores, Option<i64>, PersistOperation, SealedWrite) -> Fut<Option<i64>>,
@@ -46,42 +70,98 @@ pub(crate) struct Ops {
     pub rings: fn(&SentinelConfig, &str) -> Option<Vec<String>>,
 }
 
+/// Runs `future` on the model's connection: its seal and ledger rows live next to it (PHP's
+/// `Tables::seals($sealable)`), so they commit or roll back with the row.
+fn on_model<M: Sealable, T>(future: impl Future<Output = Result<T, SentinelError>> + Send + 'static) -> Fut<T> {
+    Box::pin(crate::support::on_connection(M::META.connection, || future))
+}
+
 fn ops<M: Sealable>() -> Ops {
     Ops {
-        seal: |stores, id, request| Box::pin(async move { SealModel.execute::<M>(&stores, id, &request).await }),
-        verify: |stores, id, seal, context| {
-            Box::pin(async move { VerifyModel.execute::<M>(&stores, id, seal.as_deref(), context).await })
+        seal: |stores, id, request| {
+            on_model::<M, _>(async move { SealModel.execute::<M>(&stores, id, &request).await })
         },
-        verify_all: |stores, id| Box::pin(async move { VerifyModel.all::<M>(&stores, id).await }),
+        verify: |stores, id, seal, context| {
+            on_model::<M, _>(async move { VerifyModel.execute::<M>(&stores, id, seal.as_deref(), context).await })
+        },
+        verify_all: |stores, id, context| {
+            on_model::<M, _>(async move { VerifyModel.all_in::<M>(&stores, id, context).await })
+        },
+        retrieved: |stores, id| on_model::<M, _>(async move { VerifyRetrievedModel.execute::<M>(&stores, id).await }),
+        inspect: |config| {
+            let seals = crate::seals::compile::<M>(config)?;
+            let present: Vec<&str> = M::META.columns.iter().map(|column| column.name).collect();
+            let mut missing: Vec<String> = Vec::new();
+            let mut inspected = Vec::new();
+            for seal in &seals {
+                let lacking: Vec<String> = seal
+                    .columns()
+                    .into_iter()
+                    .filter(|column| !present.contains(column))
+                    .map(str::to_owned)
+                    .collect();
+                for column in &lacking {
+                    if !missing.contains(column) {
+                        missing.push(column.clone());
+                    }
+                }
+                inspected.push(InspectedSeal {
+                    name: seal.name.clone(),
+                    ring: seal.ring.clone(),
+                    algorithms: seal
+                        .algorithms
+                        .iter()
+                        .map(|algorithm| algorithm.as_str().to_owned())
+                        .collect(),
+                    manifest: seal
+                        .manifest()
+                        .into_iter()
+                        .map(|(name, tag)| format!("{name}:{tag}"))
+                        .collect(),
+                    missing_columns: lacking,
+                });
+            }
+            Ok(Inspection {
+                rings: seals.iter().map(|seal| seal.ring.clone()).collect(),
+                missing_columns: missing,
+                connection: M::META.connection,
+                seals: inspected,
+            })
+        },
+        values: |stores, id, seal| {
+            on_model::<M, _>(async move { InspectModel.values::<M>(&stores, id, seal.as_deref()).await })
+        },
         acknowledge: |stores, policy, id, input| {
-            Box::pin(async move {
+            on_model::<M, _>(async move {
                 AcknowledgeTampering
                     .execute::<M>(&stores, policy.as_deref(), id, &input)
                     .await
             })
         },
         unseal: |stores, policy, id, input| {
-            Box::pin(async move { UnsealModel.execute::<M>(&stores, policy.as_deref(), id, &input).await })
+            on_model::<M, _>(async move { UnsealModel.execute::<M>(&stores, policy.as_deref(), id, &input).await })
         },
         persist: |stores, id, operation, write| {
-            Box::pin(async move { PersistSealedModel.execute::<M>(&stores, id, operation, write).await })
+            on_model::<M, _>(async move { PersistSealedModel.execute::<M>(&stores, id, operation, write).await })
         },
         history: |stores, id, seal, limit| {
-            Box::pin(async move {
+            on_model::<M, _>(async move {
                 ReadLedgerHistory
                     .execute::<M>(&stores, id, seal.as_deref(), limit)
                     .await
             })
         },
         current: |stores, id, seal| {
-            Box::pin(async move { ReadLedgerHistory.current::<M>(&stores, id, seal.as_deref()).await })
+            on_model::<M, _>(async move { ReadLedgerHistory.current::<M>(&stores, id, seal.as_deref()).await })
         },
-        scan: |stores, options| Box::pin(async move { ScanSeals.execute::<M>(&stores, &options).await }),
+        scan: |stores, options| on_model::<M, _>(async move { ScanSeals.execute::<M>(&stores, &options).await }),
         reseal: |stores, policy, options| {
-            Box::pin(async move { ResealModels.execute::<M>(&stores, policy.as_deref(), &options).await })
+            on_model::<M, _>(async move { ResealModels.execute::<M>(&stores, policy.as_deref(), &options).await })
         },
-        seal_missing: |stores, options| Box::pin(async move { SealMissing.execute::<M>(&stores, &options).await }),
-        exists: |id| Box::pin(async move { Ok(crate::seals::engine::reload::<M>(id, false).await?.is_some()) }),
+        seal_missing: |stores, options| {
+            on_model::<M, _>(async move { SealMissing.execute::<M>(&stores, &options).await })
+        },
+        exists: |id| on_model::<M, _>(async move { Ok(crate::seals::engine::reload::<M>(id, false).await?.is_some()) }),
         rings: |config, seal| {
             crate::seals::definition::<M>(config, Some(seal))
                 .ok()

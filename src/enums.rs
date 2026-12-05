@@ -312,6 +312,16 @@ string_enum! {
 }
 
 string_enum! {
+    /// What loading a model whose `verify_on_retrieve` seal fails does.
+    Reaction {
+        /// Fail with `TamperedModel` (after reporting).
+        Throw = "throw",
+        /// Only report (`TamperDetected` + a warning).
+        Report = "report",
+    }
+}
+
+string_enum! {
     /// What a write does to a row whose seal fails.
     TamperedWritePolicy {
         /// Refuse the write.

@@ -11,7 +11,7 @@ use crate::error::SentinelError;
 use crate::events::KeyIntegrityViolated;
 use crate::keys::{EnvelopeData, EnvelopeIdentity, KeyMaterial, SealingKey, codec, envelope, resolve_status};
 use crate::models::Key;
-use crate::support::{clock, identifiers};
+use crate::support::{clock, identifiers, on_connection};
 
 /// A key as listed: everything but the material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -211,7 +211,14 @@ impl KeyStores {
         for driver in Self::drivers(config) {
             let found = match driver {
                 "config" => self.config_keys(ring)?.into_iter().find(|key| key.key_id == key_id),
-                _ => self.database_find(ring, key_id).await?,
+                "database" => self.database_find(ring, key_id).await?,
+                custom => {
+                    self.config
+                        .drivers
+                        .build_key_store(custom, ring, config)?
+                        .find(key_id)
+                        .await?
+                }
             };
             if let Some(key) = found {
                 return Ok(Some(self.revoked(key)));
@@ -240,7 +247,14 @@ impl KeyStores {
                     })
                     .transpose()?
                     .filter(SealingKey::can_sign),
-                _ => self.database_signing_key(ring).await?,
+                "database" => self.database_signing_key(ring).await?,
+                custom => self
+                    .config
+                    .drivers
+                    .build_key_store(custom, ring, config)?
+                    .signing_key()
+                    .await?
+                    .filter(SealingKey::can_sign),
             };
             if let Some(key) = candidate
                 && !revoked.contains(&format!("{}:{}", key.ring, key.key_id))
@@ -267,7 +281,14 @@ impl KeyStores {
             for driver in Self::drivers(config) {
                 let found = match driver {
                     "config" => self.config_keys(&name)?,
-                    _ => self.database_all(&name).await?,
+                    "database" => self.database_all(&name).await?,
+                    custom => {
+                        self.config
+                            .drivers
+                            .build_key_store(custom, &name, config)?
+                            .all()
+                            .await?
+                    }
                 };
                 keys.extend(found.into_iter().map(|key| KeyInfo::of(&self.revoked(key))));
             }
@@ -333,12 +354,14 @@ impl KeyStores {
         Ok(key)
     }
 
+    /// The connection of the key table (`None`: the default one).
+    pub(crate) fn connection(&self) -> Option<&str> {
+        self.config.connection.as_deref().filter(|name| !name.trim().is_empty())
+    }
+
     async fn database_find(&self, ring: &str, key_id: &str) -> Result<Option<SealingKey>, SentinelError> {
-        let row = Key::query()
-            .filter(Key::ring.eq(ring))
-            .filter(Key::kid.eq(key_id))
-            .first()
-            .await?;
+        let query = Key::query().filter(Key::ring.eq(ring)).filter(Key::kid.eq(key_id));
+        let row = on_connection(self.connection(), || query.first()).await?;
         Ok(match row {
             Some(row) => self.open(&row).await,
             None => None,
@@ -346,13 +369,12 @@ impl KeyStores {
     }
 
     async fn database_signing_key(&self, ring: &str) -> Result<Option<SealingKey>, SentinelError> {
-        let rows = Key::query()
+        let query = Key::query()
             .filter(Key::ring.eq(ring))
             .filter(Key::status.eq(KeyStatus::Active))
             .order_by(Key::activates_at.desc())
-            .order_by(Key::id.desc())
-            .get()
-            .await?;
+            .order_by(Key::id.desc());
+        let rows = on_connection(self.connection(), || query.get()).await?;
         for row in rows {
             if let Some(key) = self.open(&row).await
                 && key.can_sign()
@@ -364,12 +386,11 @@ impl KeyStores {
     }
 
     async fn database_all(&self, ring: &str) -> Result<Vec<SealingKey>, SentinelError> {
-        let rows = Key::query()
+        let query = Key::query()
             .filter(Key::ring.eq(ring))
             .order_by(Key::activates_at.asc())
-            .order_by(Key::id.asc())
-            .get()
-            .await?;
+            .order_by(Key::id.asc());
+        let rows = on_connection(self.connection(), || query.get()).await?;
         let mut keys = Vec::with_capacity(rows.len());
         for row in rows {
             if let Some(key) = self.open(&row).await {
@@ -398,8 +419,8 @@ impl KeyStores {
         let sealed = envelope::seal(&data)?;
         let (owner_type, owner_id) = owner_columns(data.owner.as_deref())?;
         let now = clock::now();
-        let inserted = laravel::db::table("sentinel_keys")
-            .insert(values! {
+        let inserted = on_connection(self.connection(), || {
+            laravel::db::table("sentinel_keys").insert(values! {
                 ring: data.ring.as_str(),
                 kid: data.key_id.as_str(),
                 algorithm: data.algorithm.as_str(),
@@ -415,7 +436,8 @@ impl KeyStores {
                 created_at: now,
                 updated_at: now,
             })
-            .await;
+        })
+        .await;
         match inserted {
             Ok(_) => {}
             Err(error) if laravel::db::is_unique_violation(&error) => {
@@ -452,52 +474,55 @@ impl KeyStores {
         let (ring_name, kid) = (ring.to_owned(), key_id.to_owned());
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<SentinelError>));
         let kept = std::sync::Arc::clone(&slot);
-        let outcome = laravel::db::transaction(async move |_| {
-            let result = async {
-                let row = Key::query()
-                    .filter(Key::ring.eq(ring_name.as_str()))
-                    .filter(Key::kid.eq(kid.as_str()))
-                    .lock_for_update()
-                    .first()
-                    .await?
-                    .ok_or_else(|| SentinelError::UnknownKey {
-                        ring: ring_name.clone(),
-                        key_id: kid.clone(),
-                    })?;
-                let (data, _) = envelope::open(&identity_of(&row), &row.envelope, stores.config.require_bound_label.0)?;
-                let changed = change(data);
-                let sealed = envelope::seal(&changed)?;
-                let (owner_type, owner_id) = owner_columns(changed.owner.as_deref())?;
-                let update = Key::query().filter(Key::id.eq(row.id)).update_values(values! {
-                    status: changed.status.as_str(),
-                    envelope: sealed.as_str(),
-                    activates_at: changed.activates_at,
-                    signs_until: changed.signs_until,
-                    verifies_until: changed.verifies_until,
-                    revoked_at: changed.revoked_at,
-                    label: changed.label.as_deref(),
-                    owner_type: owner_type.as_deref(),
-                    owner_id: owner_id,
-                    updated_at: clock::now(),
-                });
-                update.await?;
-                if let Some(reason) = revocation_reason {
-                    Key::query()
-                        .filter(Key::id.eq(row.id))
-                        .update()
-                        .revocation_reason(Some(reason))
-                        .await?;
+        let outcome = on_connection(self.connection(), || {
+            laravel::db::transaction(async move |_| {
+                let result = async {
+                    let row = Key::query()
+                        .filter(Key::ring.eq(ring_name.as_str()))
+                        .filter(Key::kid.eq(kid.as_str()))
+                        .lock_for_update()
+                        .first()
+                        .await?
+                        .ok_or_else(|| SentinelError::UnknownKey {
+                            ring: ring_name.clone(),
+                            key_id: kid.clone(),
+                        })?;
+                    let (data, _) =
+                        envelope::open(&identity_of(&row), &row.envelope, stores.config.require_bound_label.0)?;
+                    let changed = change(data);
+                    let sealed = envelope::seal(&changed)?;
+                    let (owner_type, owner_id) = owner_columns(changed.owner.as_deref())?;
+                    let update = Key::query().filter(Key::id.eq(row.id)).update_values(values! {
+                        status: changed.status.as_str(),
+                        envelope: sealed.as_str(),
+                        activates_at: changed.activates_at,
+                        signs_until: changed.signs_until,
+                        verifies_until: changed.verifies_until,
+                        revoked_at: changed.revoked_at,
+                        label: changed.label.as_deref(),
+                        owner_type: owner_type.as_deref(),
+                        owner_id: owner_id,
+                        updated_at: clock::now(),
+                    });
+                    update.await?;
+                    if let Some(reason) = revocation_reason {
+                        Key::query()
+                            .filter(Key::id.eq(row.id))
+                            .update()
+                            .revocation_reason(Some(reason))
+                            .await?;
+                    }
+                    Ok::<(), SentinelError>(())
                 }
-                Ok::<(), SentinelError>(())
-            }
-            .await;
-            match result {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
-                    Err(laravel::Error::msg("sentinel: key update rolled back"))
+                .await;
+                match result {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                        Err(laravel::Error::msg("sentinel: key update rolled back"))
+                    }
                 }
-            }
+            })
         })
         .await;
         if let Some(error) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
@@ -519,6 +544,10 @@ impl KeyStores {
     ///
     /// An unknown key or a database failure.
     pub(crate) async fn reseal(&self, ring: &str, key_id: &str, dry_run: bool) -> Result<KeyReseal, SentinelError> {
+        on_connection(self.connection(), || self.reseal_on(ring, key_id, dry_run)).await
+    }
+
+    async fn reseal_on(&self, ring: &str, key_id: &str, dry_run: bool) -> Result<KeyReseal, SentinelError> {
         let row = Key::query()
             .filter(Key::ring.eq(ring))
             .filter(Key::kid.eq(key_id))

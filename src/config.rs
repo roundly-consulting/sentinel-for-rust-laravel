@@ -11,6 +11,7 @@ use std::str::FromStr;
 use laravel::config::{Env, Section};
 use package_toolkit_for_rust_laravel::config::Secret;
 
+use crate::drivers::Drivers;
 use crate::enums::{Algorithm, DigestAlgorithm, TamperedWritePolicy};
 use crate::error::SentinelError;
 use crate::http::components;
@@ -449,6 +450,64 @@ pub struct SentinelConfig {
     /// How often `sentinel:prune` runs (`SENTINEL_SCHEDULE_PRUNE`).
     #[env("SENTINEL_SCHEDULE_PRUNE", default = "daily")]
     pub schedule_prune: String,
+
+    /// Seal and verify on every write through the package (`SENTINEL_AUTO_SEAL`); off, seals
+    /// move only through the explicit API (`seal`, `reseal_where`, `seal-missing`).
+    #[env("SENTINEL_AUTO_SEAL", default = Flag(true))]
+    pub auto_seal: Flag,
+
+    /// What a model loaded with [`crate::retrieve`] does when a `verify_on_retrieve` seal is not
+    /// intact: `throw` (the default) or `report` (`SENTINEL_RETRIEVE_REACTION`).
+    #[env("SENTINEL_RETRIEVE_REACTION", default = "throw")]
+    pub retrieve_reaction: String,
+
+    /// Also compare with the ledger on retrieve (`SENTINEL_RETRIEVE_CHECKS_LEDGER`).
+    #[env("SENTINEL_RETRIEVE_CHECKS_LEDGER", default = Flag(false))]
+    pub retrieve_checks_ledger: Flag,
+
+    /// The status `verify_seals` answers a model that isn't intact with (400..=599).
+    #[section(default = 409)]
+    pub verified_status: u16,
+
+    /// Whether `verify_seals` aborts (`abort`, the default) or only reports
+    /// (`SENTINEL_VERIFIED_REACTION`).
+    #[env("SENTINEL_VERIFIED_REACTION", default = "abort")]
+    pub verified_reaction: String,
+
+    /// The connection of the key, idempotency and nonce tables (`SENTINEL_DB_CONNECTION`;
+    /// none: the default connection).
+    #[env("SENTINEL_DB_CONNECTION")]
+    pub connection: Option<String>,
+
+    /// The connections whose ledger is checkpointed and verified (`None` = the default one).
+    #[section(default = vec![None])]
+    pub ledger_connections: Vec<Option<String>>,
+
+    /// The cache store of the `cache` anchor (`SENTINEL_ANCHOR_CACHE_STORE`; none: the default).
+    #[env("SENTINEL_ANCHOR_CACHE_STORE")]
+    pub anchor_cache_store: Option<String>,
+
+    /// Where idempotency records live: `database`, `cache`, or a store bound with
+    /// [`crate::Drivers::idempotency_store`] (`SENTINEL_IDEMPOTENCY_STORE`).
+    #[env("SENTINEL_IDEMPOTENCY_STORE", default = "database")]
+    pub idempotency_store: String,
+
+    /// The cache store of the `cache` idempotency store (`SENTINEL_IDEMPOTENCY_CACHE_STORE`).
+    #[env("SENTINEL_IDEMPOTENCY_CACHE_STORE")]
+    pub idempotency_cache_store: Option<String>,
+
+    /// Where nonces live: `database`, `cache`, or a store bound with
+    /// [`crate::Drivers::nonce_store`] (`SENTINEL_NONCE_STORE`).
+    #[env("SENTINEL_NONCE_STORE", default = "database")]
+    pub nonce_store: String,
+
+    /// The cache store of the `cache` nonce store (`SENTINEL_NONCE_CACHE_STORE`).
+    #[env("SENTINEL_NONCE_CACHE_STORE")]
+    pub nonce_cache_store: Option<String>,
+
+    /// Custom key-store and anchor drivers (see [`crate::drivers`]).
+    #[section(default = Drivers::default())]
+    pub drivers: Drivers,
 }
 
 #[allow(clippy::unnecessary_wraps)] // the `from_env` hook's signature
@@ -584,7 +643,7 @@ impl SentinelConfig {
             }
         }
         for (name, ring) in &self.rings.0 {
-            validate_ring(name, ring)?;
+            validate_ring(&self.drivers, name, ring)?;
         }
         self.ring(&self.default_ring)?;
         self.ring(&self.ledger_ring)?;
@@ -594,13 +653,11 @@ impl SentinelConfig {
         self.profile(None)?;
         validate_outbound(self)?;
         for anchor in self.anchor_names() {
-            if !["cache", "filesystem", "log"].contains(&anchor.as_str()) {
-                return Err(SentinelError::config(
-                    "ledger.anchors",
-                    format!("names the unknown anchor [{anchor}]; use cache, filesystem or log"),
-                ));
+            if !self.drivers.has_anchor(&anchor) {
+                return Err(crate::drivers::unknown_anchor(&anchor));
             }
         }
+        validate_stores(self)?;
         for (key, value) in [
             ("schedule.checkpoint", &self.schedule_checkpoint),
             ("schedule.verify", &self.schedule_verify),
@@ -631,31 +688,26 @@ impl SentinelConfig {
     }
 }
 
-fn validate_ring(name: &str, ring: &RingConfig) -> Result<(), SentinelError> {
+fn validate_ring(drivers: &Drivers, name: &str, ring: &RingConfig) -> Result<(), SentinelError> {
     if !identifiers::is_ring(name) {
         return Err(SentinelError::config(
             format!("keys.rings.{name}"),
             "must be named [a-z][a-z0-9_-]{0,63}",
         ));
     }
-    let drivers: &[&str] = &["config", "database", "chain"];
-    if !drivers.contains(&ring.driver.as_str()) {
-        return Err(SentinelError::config(
-            format!("keys.rings.{name}.driver"),
-            format!("names the unknown driver [{}]", ring.driver),
-        ));
+    if !drivers.has_key_store(&ring.driver) {
+        return Err(crate::drivers::unknown_driver(name, &ring.driver));
     }
-    if ring.driver == "chain"
-        && (ring.drivers.is_empty()
-            || ring
-                .drivers
-                .iter()
-                .any(|driver| !["config", "database"].contains(&driver.as_str())))
-    {
-        return Err(SentinelError::config(
-            format!("keys.rings.{name}.drivers"),
-            "must list config and/or database",
-        ));
+    if ring.driver == "chain" {
+        if ring.drivers.is_empty() || ring.drivers.iter().any(|driver| driver == "chain") {
+            return Err(SentinelError::config(
+                format!("keys.rings.{name}.drivers"),
+                "must list the drivers of the chain (config, database or a registered one; no chain)",
+            ));
+        }
+        if let Some(unknown) = ring.drivers.iter().find(|driver| !drivers.has_key_store(driver)) {
+            return Err(crate::drivers::unknown_driver(name, unknown));
+        }
     }
     if ring.algorithms.is_empty() {
         return Err(SentinelError::config(
@@ -762,6 +814,60 @@ fn validate_outbound(config: &SentinelConfig) -> Result<(), SentinelError> {
         return Err(SentinelError::config(
             "signatures.outbound.tag",
             "must be a printable ASCII string or null",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_stores(config: &SentinelConfig) -> Result<(), SentinelError> {
+    if !(400..=599).contains(&config.verified_status) {
+        return Err(SentinelError::config(
+            "middleware.verified_status",
+            "must be an integer between 400 and 599",
+        ));
+    }
+    if !["abort", "report"].contains(&config.verified_reaction.trim()) {
+        return Err(SentinelError::config(
+            "middleware.verified_reaction",
+            "must be abort or report",
+        ));
+    }
+    if !["throw", "report"].contains(&config.retrieve_reaction.trim()) {
+        return Err(SentinelError::config(
+            "verification.retrieve_reaction",
+            "must be throw or report",
+        ));
+    }
+    if config.ledger_connections.is_empty() {
+        return Err(SentinelError::config(
+            "ledger.connections",
+            "must be a non-empty list of connection names (null = default)",
+        ));
+    }
+    for (key, store) in [
+        ("idempotency.store", &config.idempotency_store),
+        ("nonces.store", &config.nonce_store),
+    ] {
+        if !identifiers::is_ring(store.trim()) {
+            return Err(SentinelError::config(
+                key,
+                "must be database, cache or the name of a bound store",
+            ));
+        }
+    }
+    if !config.drivers.has_idempotency_store(config.idempotency_store.trim()) {
+        return Err(crate::drivers::unknown_store(
+            "idempotency.store",
+            "Drivers::idempotency_store()",
+        ));
+    }
+    if !config.drivers.has_nonce_store(config.nonce_store.trim()) {
+        return Err(crate::drivers::unknown_store("nonces.store", "Drivers::nonce_store()"));
+    }
+    if config.idempotency.transactional && config.idempotency_store.trim() != "database" {
+        return Err(SentinelError::config(
+            "idempotency.transactional",
+            "needs idempotency.store = database \u{2014} a cache record is not rolled back with the transaction",
         ));
     }
     Ok(())

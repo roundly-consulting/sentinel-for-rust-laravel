@@ -333,7 +333,7 @@ impl RotateKey {
             .as_ref()
             .map_or_else(|| stores.writable(&request.ring), |key| key.driver == "database");
         let result = if in_database {
-            Self::database(stores, &request, algorithm).await?
+            crate::support::on_connection(stores.connection(), || Self::database(stores, &request, algorithm)).await?
         } else {
             Self::config(&request.ring, config.previous.expose(), algorithm, current.as_ref())?
         };
@@ -557,10 +557,8 @@ impl ResealKeyEnvelopes {
         };
         let mut results = Vec::new();
         for name in rings {
-            let key_ids: Vec<String> = Key::query()
-                .filter(Key::ring.eq(name.as_str()))
-                .order_by(Key::id.asc())
-                .get()
+            let query = Key::query().filter(Key::ring.eq(name.as_str())).order_by(Key::id.asc());
+            let key_ids: Vec<String> = crate::support::on_connection(stores.connection(), || query.get())
                 .await?
                 .into_iter()
                 .map(|key| key.kid)

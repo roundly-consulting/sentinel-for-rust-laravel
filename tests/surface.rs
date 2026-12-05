@@ -16,7 +16,7 @@ use sentinel_for_rust_laravel::{Call, HasSeals, SentinelApi, SentinelFake, regis
 
 #[test]
 fn the_manager_reaches_every_action() {
-    testing_for_rust_laravel::api::assert_manager_reaches_every_action(DIR, 33);
+    testing_for_rust_laravel::api::assert_manager_reaches_every_action(DIR, 36);
 }
 
 #[laravel::test]
@@ -67,6 +67,18 @@ async fn the_fake_records_every_call_and_still_runs_it(app: Application) -> lara
     assert!(calls.contains(&Call::LedgerVerified));
     assert!(calls.contains(&Call::Scanned("invoice".to_owned())));
     assert!(calls.contains(&Call::Pruned));
+    let api = sentinel().await?;
+    api.retrieved(&model).await?;
+    api.check().await?;
+    api.verify_all_in(
+        sentinel_for_rust_laravel::enums::VerificationContext::Middleware,
+        &model,
+    )
+    .await?;
+    assert!(api.inspect_values(&model, None).await?.is_some());
+    let calls = fake.calls();
+    assert!(calls.contains(&Call::Retrieved(model.clone())));
+    assert!(calls.contains(&Call::Checked));
     // A config-driver rotation fails (no database key), and is still recorded.
     let _ = sentinel().await?.rotate_key(RotateKey::new("default")).await;
     fake.assert_rotated("default");

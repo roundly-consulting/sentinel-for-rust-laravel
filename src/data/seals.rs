@@ -102,6 +102,9 @@ pub enum PersistOperation {
     Update,
     /// A delete.
     Delete,
+    /// A soft delete: the write sets the deleted-at column; the seals covering it (or
+    /// `updated_at`, or with computed fields) are re-sealed. A restore is an `Update`.
+    SoftDelete,
 }
 
 /// Verify every row of a sealable model type.

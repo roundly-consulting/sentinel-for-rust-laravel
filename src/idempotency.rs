@@ -17,7 +17,7 @@ use crate::error::SentinelError;
 use crate::http::sf::{self, Bare};
 use crate::keys::cipher;
 use crate::models::IdempotencyKey;
-use crate::support::clock;
+use crate::support::{clock, on_connection};
 
 /// The shortest TTL of a callback key.
 pub const MIN_TTL: i64 = 60;
@@ -307,11 +307,11 @@ pub struct IdempotentRequest {
 }
 
 impl IdempotentRequest {
-    fn identity(&self) -> String {
+    fn identity(&self, store: &str) -> String {
         encode(&Jv::Object(vec![
             ("key".to_owned(), Jv::str(&self.key_digest)),
             ("scope".to_owned(), Jv::str(&self.scope)),
-            ("store".to_owned(), Jv::str(STORE)),
+            ("store".to_owned(), Jv::str(store)),
             ("v".to_owned(), Jv::str("sentinel.idempotent-response/1")),
         ]))
         .unwrap_or_default()
@@ -324,12 +324,27 @@ impl IdempotentRequest {
 ///
 /// No `APP_KEY`.
 pub fn seal(snapshot: &ResponseSnapshot, request: &IdempotentRequest, encrypt: bool) -> Result<String, SentinelError> {
+    seal_in(STORE, snapshot, request, encrypt)
+}
+
+/// Seals a snapshot for the store `store` (`database`, `cache`): the payload is bound to it, so
+/// one store's record never opens in another.
+///
+/// # Errors
+///
+/// No `APP_KEY`.
+pub fn seal_in(
+    store: &str,
+    snapshot: &ResponseSnapshot,
+    request: &IdempotentRequest,
+    encrypt: bool,
+) -> Result<String, SentinelError> {
     let json = snapshot.to_json();
     if encrypt {
         cipher::encrypt(
             cipher::IDEMPOTENT_RESPONSE,
             json.as_bytes(),
-            request.identity().as_bytes(),
+            request.identity(store).as_bytes(),
         )
     } else {
         Ok(json)
@@ -339,6 +354,11 @@ pub fn seal(snapshot: &ResponseSnapshot, request: &IdempotentRequest, encrypt: b
 /// Opens a stored snapshot; `None` when it can't be (another key, tampering, a plain record while
 /// encryption is on).
 pub fn open(payload: &str, request: &IdempotentRequest, encrypt: bool) -> Option<ResponseSnapshot> {
+    open_in(STORE, payload, request, encrypt)
+}
+
+/// Opens a snapshot sealed for the store `store`.
+pub fn open_in(store: &str, payload: &str, request: &IdempotentRequest, encrypt: bool) -> Option<ResponseSnapshot> {
     if payload.starts_with('{') {
         return if encrypt {
             None
@@ -346,7 +366,7 @@ pub fn open(payload: &str, request: &IdempotentRequest, encrypt: bool) -> Option
             ResponseSnapshot::from_json(payload).ok()
         };
     }
-    let plaintext = cipher::decrypt(cipher::IDEMPOTENT_RESPONSE, payload, request.identity().as_bytes())
+    let plaintext = cipher::decrypt(cipher::IDEMPOTENT_RESPONSE, payload, request.identity(store).as_bytes())
         .ok()
         .flatten()?;
     ResponseSnapshot::from_json(std::str::from_utf8(&plaintext).ok()?).ok()
@@ -407,15 +427,23 @@ fn plus(at: Timestamp, seconds: i64) -> Timestamp {
     at.checked_add(SignedDuration::from_secs(seconds)).unwrap_or(at)
 }
 
-/// Claims a key (or decides replay, reuse, in progress, unavailable).
+/// Claims a key (or decides replay, reuse, in progress, unavailable) in the configured store.
 ///
 /// # Errors
 ///
-/// A database failure.
+/// A store that can't be used, or its failure.
 pub async fn begin(config: &SentinelConfig, request: &IdempotentRequest) -> Result<IdempotencyDecision, SentinelError> {
+    store(config)?.begin(request).await
+}
+
+async fn database_begin(
+    encrypt: bool,
+    lock_seconds: i64,
+    request: &IdempotentRequest,
+) -> Result<IdempotencyDecision, SentinelError> {
     let now = clock::now();
     let token = random::token(43)?;
-    let lease = request.lease.unwrap_or(config.idempotency.lock_seconds);
+    let lease = request.lease.unwrap_or(lock_seconds);
     for _ in 0..3 {
         let inserted = db::table("sentinel_idempotency_keys")
             .insert_or_ignore(values! {
@@ -440,7 +468,6 @@ pub async fn begin(config: &SentinelConfig, request: &IdempotentRequest) -> Resu
         }
         let request = request.clone();
         let token = token.clone();
-        let encrypt = config.idempotency.encrypt;
         let decision = db::transaction(async move |_| decide(&request, now, &token, lease, encrypt).await).await?;
         if let Some(decision) = decision {
             return Ok(decision);
@@ -545,13 +572,29 @@ async fn decide(
     take_over(row.expires_at, created_at).await.map(Some)
 }
 
-/// Stores the response of an owned request: `false` when the claim was lost.
+/// Stores the response of an owned request in the configured store: `false` when the claim was
+/// lost.
 ///
 /// # Errors
 ///
-/// No `APP_KEY`, or a database failure.
+/// No `APP_KEY`, a store that can't be used, or its failure.
 pub async fn complete(
     config: &SentinelConfig,
+    request: &IdempotentRequest,
+    snapshot: &ResponseSnapshot,
+) -> Result<bool, SentinelError> {
+    store(config)?.complete(request, snapshot).await
+}
+
+fn lost(request: &IdempotentRequest) {
+    tracing::warn!(
+        scope = %request.scope,
+        "Sentinel: an idempotent request finished after losing its key to another request."
+    );
+}
+
+async fn database_complete(
+    encrypt: bool,
     request: &IdempotentRequest,
     snapshot: &ResponseSnapshot,
 ) -> Result<bool, SentinelError> {
@@ -560,7 +603,7 @@ pub async fn complete(
     };
     let now = clock::now();
     let response = if snapshot.replayable {
-        Some(seal(snapshot, request, config.idempotency.encrypt)?)
+        Some(seal(snapshot, request, encrypt)?)
     } else {
         None
     };
@@ -578,21 +621,23 @@ pub async fn complete(
         })
         .await?;
     if affected != 1 {
-        tracing::warn!(
-            scope = %request.scope,
-            "Sentinel: an idempotent request finished after losing its key to another request."
-        );
+        lost(request);
         return Ok(false);
     }
     Ok(true)
 }
 
-/// Gives an owned key back (the handler failed): the next request may proceed.
+/// Gives an owned key back (the handler failed) in the configured store: the next request may
+/// proceed.
 ///
 /// # Errors
 ///
-/// A database failure.
+/// A store that can't be used, or its failure.
 pub async fn release(request: &IdempotentRequest) -> Result<(), SentinelError> {
+    store(&SentinelConfig::current())?.release(request).await
+}
+
+async fn database_release(request: &IdempotentRequest) -> Result<(), SentinelError> {
     if let Some(token) = &request.owner_token {
         IdempotencyKey::query()
             .filter(IdempotencyKey::key_digest.eq(request.key_digest.as_str()))
@@ -604,12 +649,16 @@ pub async fn release(request: &IdempotentRequest) -> Result<(), SentinelError> {
     Ok(())
 }
 
-/// Forgets a key digest; `true` when a row was deleted.
+/// Forgets a key digest in the configured store; `true` when it was there.
 ///
 /// # Errors
 ///
-/// A database failure.
+/// A store that can't be used, or its failure.
 pub async fn forget(key_digest: &str) -> Result<bool, SentinelError> {
+    store(&SentinelConfig::current())?.forget(key_digest).await
+}
+
+async fn database_forget(key_digest: &str) -> Result<bool, SentinelError> {
     Ok(IdempotencyKey::query()
         .filter(IdempotencyKey::key_digest.eq(key_digest))
         .delete()
@@ -621,22 +670,452 @@ fn expired(now: Timestamp) -> laravel::db::Condition {
     IdempotencyKey::expires_at.le(now) & (IdempotencyKey::status.eq(COMPLETED) | IdempotencyKey::locked_until.le(now))
 }
 
-/// Deletes expired keys; returns how many.
+/// Deletes expired keys of the configured store; returns how many (a cache store expires its
+/// own entries: always 0).
 ///
 /// # Errors
 ///
-/// A database failure.
+/// A store that can't be used, or its failure.
 pub async fn prune(now: Timestamp) -> Result<u64, SentinelError> {
-    Ok(IdempotencyKey::query().filter(expired(now)).delete().await?)
+    store(&SentinelConfig::current())?.prune(now).await
 }
 
-/// Counts expired keys.
+/// Counts expired keys of the configured store.
 ///
 /// # Errors
 ///
-/// A database failure.
+/// A store that can't be used, or its failure.
 pub async fn count_expired(now: Timestamp) -> Result<u64, SentinelError> {
-    Ok(IdempotencyKey::query().filter(expired(now)).count().await?)
+    store(&SentinelConfig::current())?.count_expired(now).await
+}
+
+/// Where idempotency records live (PHP's `Contracts\IdempotencyStore`). The built-in stores are
+/// `database` and `cache`; a host registers its own with [`crate::Drivers::idempotency_store`]
+/// and names it in `SENTINEL_IDEMPOTENCY_STORE`.
+#[package_toolkit_for_rust_laravel::async_trait]
+pub trait IdempotencyStore: Send + Sync {
+    /// Claims the key, or decides replay, reuse, in progress or unavailable.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    async fn begin(&self, request: &IdempotentRequest) -> Result<IdempotencyDecision, SentinelError>;
+
+    /// Stores the response of an owned request: `false` when the claim was lost.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    async fn complete(&self, request: &IdempotentRequest, snapshot: &ResponseSnapshot) -> Result<bool, SentinelError>;
+
+    /// Gives an owned key back.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    async fn release(&self, request: &IdempotentRequest) -> Result<(), SentinelError>;
+
+    /// Forgets a key digest: `true` when it was there.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    async fn forget(&self, key_digest: &str) -> Result<bool, SentinelError>;
+
+    /// Deletes expired records; returns how many.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    async fn prune(&self, now: Timestamp) -> Result<u64, SentinelError>;
+
+    /// Counts expired records (a dry-run prune).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    async fn count_expired(&self, _now: Timestamp) -> Result<u64, SentinelError> {
+        Ok(0)
+    }
+}
+
+/// The `database` store: `sentinel_idempotency_keys`, on `SENTINEL_DB_CONNECTION`.
+#[derive(Debug, Clone)]
+pub struct DatabaseIdempotencyStore {
+    encrypt: bool,
+    lock_seconds: i64,
+    connection: Option<String>,
+}
+
+impl DatabaseIdempotencyStore {
+    /// The store over `config`.
+    pub fn new(config: &SentinelConfig) -> Self {
+        Self {
+            encrypt: config.idempotency.encrypt,
+            lock_seconds: config.idempotency.lock_seconds,
+            connection: config.connection.clone().filter(|name| !name.trim().is_empty()),
+        }
+    }
+}
+
+#[package_toolkit_for_rust_laravel::async_trait]
+impl IdempotencyStore for DatabaseIdempotencyStore {
+    async fn begin(&self, request: &IdempotentRequest) -> Result<IdempotencyDecision, SentinelError> {
+        on_connection(self.connection.as_deref(), || {
+            database_begin(self.encrypt, self.lock_seconds, request)
+        })
+        .await
+    }
+
+    async fn complete(&self, request: &IdempotentRequest, snapshot: &ResponseSnapshot) -> Result<bool, SentinelError> {
+        on_connection(self.connection.as_deref(), || {
+            database_complete(self.encrypt, request, snapshot)
+        })
+        .await
+    }
+
+    async fn release(&self, request: &IdempotentRequest) -> Result<(), SentinelError> {
+        on_connection(self.connection.as_deref(), || database_release(request)).await
+    }
+
+    async fn forget(&self, key_digest: &str) -> Result<bool, SentinelError> {
+        on_connection(self.connection.as_deref(), || database_forget(key_digest)).await
+    }
+
+    async fn prune(&self, now: Timestamp) -> Result<u64, SentinelError> {
+        let query = IdempotencyKey::query().filter(expired(now));
+        Ok(on_connection(self.connection.as_deref(), || query.delete()).await?)
+    }
+
+    async fn count_expired(&self, now: Timestamp) -> Result<u64, SentinelError> {
+        let query = IdempotencyKey::query().filter(expired(now));
+        Ok(on_connection(self.connection.as_deref(), || query.count()).await?)
+    }
+}
+
+/// A record of the `cache` store (PHP's `IdempotencyRecord`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedRecord {
+    scope: String,
+    fingerprint: String,
+    completed: bool,
+    owner_token: String,
+    locked_until: Timestamp,
+    response: Option<String>,
+    response_status: Option<u16>,
+    replayable: bool,
+    completed_at: Option<Timestamp>,
+    expires_at: Timestamp,
+    created_at: Timestamp,
+}
+
+impl CachedRecord {
+    fn owned(request: &IdempotentRequest, token: &str, now: Timestamp, lease: i64) -> Self {
+        Self {
+            scope: request.scope.clone(),
+            fingerprint: request.fingerprint.clone(),
+            completed: false,
+            owner_token: token.to_owned(),
+            locked_until: plus(now, lease),
+            response: None,
+            response_status: None,
+            replayable: true,
+            completed_at: None,
+            expires_at: plus(now, request.ttl),
+            created_at: now,
+        }
+    }
+
+    fn expired(&self, now: Timestamp) -> bool {
+        self.expires_at <= now && (self.completed || self.locked_until <= now)
+    }
+
+    fn keep_until(&self) -> Timestamp {
+        if !self.completed && self.locked_until > self.expires_at {
+            self.locked_until
+        } else {
+            self.expires_at
+        }
+    }
+
+    fn owned_by(&self, request: &IdempotentRequest) -> bool {
+        !self.completed
+            && request
+                .owner_token
+                .as_deref()
+                .is_some_and(|token| constant_time_equals(self.owner_token.as_bytes(), token.as_bytes()))
+    }
+}
+
+fn retry_after(until: Timestamp, now: Timestamp) -> u64 {
+    let wait = until.as_microsecond() - now.as_microsecond();
+    let seconds = wait.div_euclid(1_000_000) + i64::from(wait.rem_euclid(1_000_000) > 0);
+    u64::try_from(seconds).unwrap_or(1).max(1)
+}
+
+/// PHP's `StateMachine::begin`: the decision on a stored record, and the record to store.
+fn transition(
+    record: Option<CachedRecord>,
+    request: &IdempotentRequest,
+    now: Timestamp,
+    token: &str,
+    lease: i64,
+    open: impl Fn(&str) -> Option<ResponseSnapshot>,
+) -> (IdempotencyDecision, Option<CachedRecord>) {
+    let record = match record {
+        Some(record) if !record.expired(now) => record,
+        _ => {
+            return (
+                IdempotencyDecision {
+                    owner_token: Some(token.to_owned()),
+                    first_seen_at: Some(now),
+                    ..IdempotencyDecision::of(IdempotencyOutcome::Proceed)
+                },
+                Some(CachedRecord::owned(request, token, now, lease)),
+            );
+        }
+    };
+    let seen = Some(record.created_at);
+    if !constant_time_equals(record.fingerprint.as_bytes(), request.fingerprint.as_bytes()) {
+        return (
+            IdempotencyDecision {
+                first_seen_at: seen,
+                ..IdempotencyDecision::of(IdempotencyOutcome::Reused)
+            },
+            None,
+        );
+    }
+    if record.completed {
+        let snapshot = if record.replayable {
+            record.response.as_deref().and_then(open)
+        } else {
+            None
+        };
+        let outcome = if snapshot.is_some() {
+            IdempotencyOutcome::Replay
+        } else {
+            IdempotencyOutcome::Unavailable
+        };
+        return (
+            IdempotencyDecision {
+                replay: snapshot,
+                first_seen_at: seen,
+                ..IdempotencyDecision::of(outcome)
+            },
+            None,
+        );
+    }
+    if record.locked_until > now {
+        return (
+            IdempotencyDecision {
+                retry_after: Some(retry_after(record.locked_until, now)),
+                first_seen_at: seen,
+                ..IdempotencyDecision::of(IdempotencyOutcome::InProgress)
+            },
+            None,
+        );
+    }
+    // The owner's lease ran out (it crashed or is too slow): take the key over.
+    let leased = CachedRecord {
+        completed: false,
+        owner_token: token.to_owned(),
+        locked_until: plus(now, lease),
+        response: None,
+        response_status: None,
+        replayable: true,
+        completed_at: None,
+        ..record
+    };
+    (
+        IdempotencyDecision {
+            owner_token: Some(token.to_owned()),
+            first_seen_at: seen,
+            ..IdempotencyDecision::of(IdempotencyOutcome::Proceed)
+        },
+        Some(leased),
+    )
+}
+
+/// The `cache` store (PHP's `CacheIdempotencyStore`): one entry per key digest, changed under a
+/// cache lock; entries expire with the record, so `prune` has nothing to do.
+#[derive(Debug, Clone)]
+pub struct CacheIdempotencyStore {
+    store: String,
+    encrypt: bool,
+    lock_seconds: i64,
+}
+
+const CACHE: &str = "cache";
+
+impl CacheIdempotencyStore {
+    /// The store over `config` (`SENTINEL_IDEMPOTENCY_CACHE_STORE`, else the default cache store).
+    ///
+    /// # Errors
+    ///
+    /// A cache store without atomic locks (`discard`) or one that isn't configured.
+    pub fn new(config: &SentinelConfig) -> Result<Self, SentinelError> {
+        Ok(Self {
+            store: lockable_store("idempotency.cache_store", config.idempotency_cache_store.as_deref())?,
+            encrypt: config.idempotency.encrypt,
+            lock_seconds: config.idempotency.lock_seconds,
+        })
+    }
+
+    /// The cache key of a record (PHP's `CacheIdempotencyStore::key`).
+    pub fn key(key_digest: &str) -> String {
+        format!("sentinel:idem:{key_digest}")
+    }
+
+    fn cache(&self) -> laravel::Result<laravel::cache::Repository> {
+        laravel::cache::store(&self.store)
+    }
+
+    async fn load(&self, key_digest: &str) -> laravel::Result<Result<Option<CachedRecord>, ()>> {
+        let stored: Option<serde_json::Value> = self.cache()?.get(&Self::key(key_digest)).await?;
+        Ok(match stored {
+            None => Ok(None),
+            Some(value) => serde_json::from_value(value).map(Some).map_err(|_| ()),
+        })
+    }
+
+    async fn save(&self, key_digest: &str, record: &CachedRecord, now: Timestamp) -> laravel::Result<()> {
+        let ttl = (record.keep_until().as_second() - now.as_second()).max(1);
+        self.cache()?.put(&Self::key(key_digest), record, seconds(ttl)).await
+    }
+
+    async fn locked<T, F, Fut>(&self, key_digest: &str, callback: F) -> Result<Option<T>, SentinelError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = laravel::Result<T>>,
+    {
+        let lock = self
+            .cache()?
+            .lock(&format!("{}:lock", Self::key(key_digest)), seconds(10));
+        match lock.block(seconds(5)).get(callback).await {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.is::<laravel::cache::LockTimeout>() => Ok(None),
+            Err(error) => Err(SentinelError::lift(error)),
+        }
+    }
+}
+
+fn seconds(seconds: i64) -> std::time::Duration {
+    std::time::Duration::from_secs(u64::try_from(seconds).unwrap_or(1))
+}
+
+/// The name of a cache store with atomic locks (PHP's `LockableCache::locks`).
+pub(crate) fn lockable_store(key: &str, name: Option<&str>) -> Result<String, SentinelError> {
+    let config = laravel::config();
+    let name = name
+        .filter(|name| !name.trim().is_empty())
+        .map_or_else(|| config.cache.default.clone(), str::to_owned);
+    match config.cache.stores.get(&name) {
+        Some(store) if store.driver() != "discard" => Ok(name),
+        _ => Err(SentinelError::config(
+            key,
+            "must name a cache store that supports atomic locks (memory, database, redis or failover)",
+        )),
+    }
+}
+
+#[package_toolkit_for_rust_laravel::async_trait]
+impl IdempotencyStore for CacheIdempotencyStore {
+    async fn begin(&self, request: &IdempotentRequest) -> Result<IdempotencyDecision, SentinelError> {
+        let token = random::token(43)?;
+        let lease = request.lease.unwrap_or(self.lock_seconds);
+        let decided = self
+            .locked(&request.key_digest, || async {
+                let Ok(record) = self.load(&request.key_digest).await? else {
+                    // An edited entry fails closed, as in the database store: never run the
+                    // handler twice on a guess.
+                    return Ok(IdempotencyDecision::of(IdempotencyOutcome::Unavailable));
+                };
+                let now = clock::now();
+                let (decision, record) = transition(record, request, now, &token, lease, |payload| {
+                    open_in(CACHE, payload, request, self.encrypt)
+                });
+                if let Some(record) = record {
+                    self.save(&request.key_digest, &record, now).await?;
+                }
+                Ok(decision)
+            })
+            .await?;
+        Ok(decided.unwrap_or_else(|| IdempotencyDecision {
+            retry_after: Some(1),
+            ..IdempotencyDecision::of(IdempotencyOutcome::InProgress)
+        }))
+    }
+
+    async fn complete(&self, request: &IdempotentRequest, snapshot: &ResponseSnapshot) -> Result<bool, SentinelError> {
+        let response = if snapshot.replayable {
+            Some(seal_in(CACHE, snapshot, request, self.encrypt)?)
+        } else {
+            None
+        };
+        let completed = self
+            .locked(&request.key_digest, || async {
+                let Ok(Some(record)) = self.load(&request.key_digest).await? else {
+                    return Ok(false);
+                };
+                if !record.owned_by(request) {
+                    return Ok(false);
+                }
+                let now = clock::now();
+                let done = CachedRecord {
+                    completed: true,
+                    response,
+                    response_status: Some(snapshot.status),
+                    replayable: snapshot.replayable,
+                    completed_at: Some(now),
+                    ..record
+                };
+                self.save(&request.key_digest, &done, now).await?;
+                Ok(true)
+            })
+            .await?
+            == Some(true);
+        if !completed {
+            lost(request);
+        }
+        Ok(completed)
+    }
+
+    async fn release(&self, request: &IdempotentRequest) -> Result<(), SentinelError> {
+        self.locked(&request.key_digest, || async {
+            if let Ok(Some(record)) = self.load(&request.key_digest).await?
+                && record.owned_by(request)
+            {
+                self.cache()?.forget(&Self::key(&request.key_digest)).await?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn forget(&self, key_digest: &str) -> Result<bool, SentinelError> {
+        let cache = self.cache()?;
+        let existed = cache.has(&Self::key(key_digest)).await?;
+        cache.forget(&Self::key(key_digest)).await?;
+        Ok(existed)
+    }
+
+    async fn prune(&self, _now: Timestamp) -> Result<u64, SentinelError> {
+        Ok(0)
+    }
+}
+
+/// The configured idempotency store (`SENTINEL_IDEMPOTENCY_STORE`).
+///
+/// # Errors
+///
+/// A cache store without locks, or a name no driver is registered under.
+pub fn store(config: &SentinelConfig) -> Result<std::sync::Arc<dyn IdempotencyStore>, SentinelError> {
+    Ok(match config.idempotency_store.trim() {
+        "database" => std::sync::Arc::new(DatabaseIdempotencyStore::new(config)),
+        "cache" => std::sync::Arc::new(CacheIdempotencyStore::new(config)?),
+        custom => config.drivers.build_idempotency_store(custom, config)?,
+    })
 }
 
 /// The result of an idempotent callback.

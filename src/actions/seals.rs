@@ -8,7 +8,7 @@ use crate::data::seals::{
     AcknowledgeTampering as AcknowledgeInput, BaselineOptions, PersistOperation, ResealOptions, ResealReport,
     ScanOptions, ScanReport, SealRequest, StatusCount,
 };
-use crate::enums::{SealEvent, VerificationContext, VerificationStatus};
+use crate::enums::{Reaction, SealEvent, VerificationContext, VerificationStatus};
 use crate::error::SentinelError;
 use crate::events::{TamperAcknowledged, fire};
 use crate::seals::engine::{self, Operation, SealWrite};
@@ -160,11 +160,108 @@ impl VerifyModel {
         stores: &KeyStores,
         id: i64,
     ) -> Result<Vec<VerificationResult>, SentinelError> {
+        self.all_in::<M>(stores, id, VerificationContext::Api).await
+    }
+
+    /// Verifies every seal of the row `id` of `M`, in `context`.
+    ///
+    /// # Errors
+    ///
+    /// An invalid definition, or a database failure.
+    pub async fn all_in<M: Sealable>(
+        &self,
+        stores: &KeyStores,
+        id: i64,
+        context: VerificationContext,
+    ) -> Result<Vec<VerificationResult>, SentinelError> {
         let mut results = Vec::new();
         for seal in compile::<M>(stores.config())? {
-            results.push(engine::verify(stores, id, &seal, VerificationContext::Api, false, true).await?);
+            results.push(engine::verify(stores, id, &seal, context, false, true).await?);
         }
         Ok(results)
+    }
+
+    /// Verifies the seal `seal` of the row `id` of `M`, in `context`.
+    ///
+    /// # Errors
+    ///
+    /// An unknown seal, or a database failure.
+    pub async fn in_context<M: Sealable>(
+        &self,
+        stores: &KeyStores,
+        id: i64,
+        seal: Option<&str>,
+        context: VerificationContext,
+    ) -> Result<VerificationResult, SentinelError> {
+        self.execute::<M>(stores, id, seal, context).await
+    }
+}
+
+/// Verifies a loaded model's `verify_on_retrieve` seals (PHP's `VerifyRetrievedModelAction`):
+/// a seal that isn't intact is reported, and fails the load under the `throw` reaction.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyRetrievedModel;
+
+impl VerifyRetrievedModel {
+    /// Verifies the row `id` of `M`; returns the verdicts.
+    ///
+    /// # Errors
+    ///
+    /// `TamperedModel` under the `throw` reaction, an invalid definition, or a database failure.
+    pub async fn execute<M: Sealable>(
+        &self,
+        stores: &KeyStores,
+        id: i64,
+    ) -> Result<Vec<VerificationResult>, SentinelError> {
+        let config = stores.config();
+        let check_ledger = config.retrieve_checks_ledger.0 && config.check_ledger.0 && config.ledger.0;
+        let default = Reaction::from_value(config.retrieve_reaction.trim()).unwrap_or(Reaction::Throw);
+        let mut results = Vec::new();
+        for seal in compile::<M>(config)? {
+            let crate::seals::Retrieve::On(reaction) = seal.retrieve else {
+                continue;
+            };
+            let result = engine::verify_with(stores, id, &seal, VerificationContext::Retrieve, check_ledger).await?;
+            let skipped = result.is_intact()
+                || (result.status == VerificationStatus::Unverifiable
+                    && result.reason.as_deref() == Some("missing_attribute"));
+            if !skipped {
+                engine::report(&result).await;
+                if reaction.unwrap_or(default) == Reaction::Throw {
+                    return Err(SentinelError::TamperedModel {
+                        kind: result.sealable_type,
+                        id: result.sealable_id,
+                        status: result.status,
+                    });
+                }
+            }
+            results.push(result);
+        }
+        Ok(results)
+    }
+}
+
+/// What `sentinel:inspect` shows of a row: the values a seal covers.
+#[derive(Debug, Clone, Default)]
+pub struct InspectModel;
+
+impl InspectModel {
+    /// The canonical value of every field of `seal` on the row `id` (`None`: no such row).
+    ///
+    /// # Errors
+    ///
+    /// An unknown seal, a value that can't be sealed, or a database failure.
+    pub async fn values<M: Sealable>(
+        &self,
+        stores: &KeyStores,
+        id: i64,
+        seal: Option<&str>,
+    ) -> Result<Option<Vec<(String, String)>>, SentinelError> {
+        let seal = definition::<M>(stores.config(), seal)?;
+        let Some(model) = engine::reload::<M>(id, false).await? else {
+            return Ok(None);
+        };
+        Ok(Some(engine::values(&model, &seal)?))
     }
 }
 
@@ -320,6 +417,7 @@ impl PersistSealedModel {
             PersistOperation::Create => Operation::Create,
             PersistOperation::Update => Operation::Update,
             PersistOperation::Delete => Operation::Delete,
+            PersistOperation::SoftDelete => Operation::SoftDelete,
         };
         let slot = std::sync::Mutex::new(Some(write));
         let slot = &slot;

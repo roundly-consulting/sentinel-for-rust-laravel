@@ -83,7 +83,10 @@ pub(crate) fn not_persisted<M: Model>(action: &'static str) -> SentinelError {
 
 /// The model's row as stored now (optionally locked).
 pub(crate) async fn reload<M: Sealable>(id: i64, lock: bool) -> Result<Option<M>, SentinelError> {
-    let query = db::table(M::META.table).filter(db::col(M::META.key.name()).eq(id));
+    let mut query = db::table(M::META.table).filter(db::col(M::META.key.name()).eq(id));
+    if let Some(connection) = M::META.connection {
+        query = query.connection(connection);
+    }
     let query = if lock { query.lock_for_update() } else { query };
     Ok(query.first::<M>().await?)
 }
@@ -561,6 +564,37 @@ pub(crate) async fn verify<M: Sealable>(
     Ok(result)
 }
 
+/// Verifies without a lock and without reporting, comparing with the ledger as told (PHP's
+/// `Verifier::verify` with `report: false`).
+pub(crate) async fn verify_with<M: Sealable>(
+    stores: &KeyStores,
+    id: i64,
+    seal: &Compiled<M>,
+    context: VerificationContext,
+    check_ledger: bool,
+) -> Result<VerificationResult, SentinelError> {
+    evaluate(stores, id, seal, context, check_ledger, false).await
+}
+
+/// The canonical `("field (tag)", value)` of every field of `seal` on `model` (PHP's
+/// `Inspector::values`).
+pub(crate) fn values<M: Sealable>(model: &M, seal: &Compiled<M>) -> Result<Vec<(String, String)>, SentinelError> {
+    let mut values = Vec::with_capacity(seal.fields.len());
+    for field in &seal.fields {
+        let raw = match (&field.resolver, &field.column) {
+            (Some(resolver), _) => resolver(model),
+            (None, Some(name)) => column(model, name).unwrap_or(Raw::Null),
+            (None, None) => Raw::Null,
+        };
+        let normalized = canonical::normalize(&field.name, field.kind, &raw)?;
+        values.push((
+            format!("{} ({})", field.name, normalized.tag),
+            normalized.value.unwrap_or_else(|| "null".to_owned()),
+        ));
+    }
+    Ok(values)
+}
+
 async fn evaluate<M: Sealable>(
     stores: &KeyStores,
     id: i64,
@@ -857,6 +891,7 @@ pub(crate) enum Operation {
     Create,
     Update,
     Delete,
+    SoftDelete,
 }
 
 fn tampered<M: Model>(id: i64, result: &VerificationResult) -> SentinelError {
@@ -871,6 +906,7 @@ fn changed_columns<M: Model>(before: &M, after: &M, columns: &[&str]) -> bool {
     columns.iter().any(|name| column(before, name) != column(after, name))
 }
 
+#[allow(clippy::too_many_lines)] // PHP's `Persister`: the checks before and the seals after each write
 /// Runs a write of a sealed model the way PHP's `Persister` wraps `save()` / `delete()`: the
 /// stored row is locked and verified first, the write runs, then the seals follow. Call it
 /// inside a transaction.
@@ -887,8 +923,9 @@ where
     let config = stores.config();
     let seals = super::compile::<M>(config)?;
     let delete = operation == Operation::Delete;
+    let soft_delete = operation == Operation::SoftDelete;
     let targets: Vec<&Compiled<M>> = seals.iter().filter(|seal| delete || seal.auto).collect();
-    if targets.is_empty() {
+    if !config.auto_seal.0 || targets.is_empty() {
         return write().await;
     }
     let mut previous: Vec<(String, Option<VerificationStatus>)> = Vec::new();
@@ -900,7 +937,7 @@ where
     if let (Some(id), Some(_)) = (id, &before) {
         for seal in &targets {
             let verdict = verify(stores, id, seal, VerificationContext::Write, true, true).await?;
-            if delete {
+            if delete || soft_delete {
                 previous.push((seal.name.clone(), Some(verdict.status)));
                 if !benign(&verdict) {
                     skip.push(seal.name.clone());
@@ -929,6 +966,27 @@ where
             .and_then(|(_, status)| *status)
     };
     match operation {
+        // A soft delete writes deleted_at (and updated_at) itself: re-seal what covers them
+        // (PHP's `Persister::afterDelete`); one on a row that isn't intact re-seals nothing.
+        Operation::SoftDelete => {
+            let Some(id) = id else { return Ok(written) };
+            let touched: Vec<&str> = std::iter::once(M::DELETED_AT)
+                .chain(M::META.updated_at.as_ref().map(|stamp| stamp.name))
+                .collect();
+            for seal in &targets {
+                let columns = seal.columns();
+                if skip.contains(&seal.name)
+                    || !(touched.iter().any(|column| columns.contains(column)) || seal.has_computed())
+                {
+                    continue;
+                }
+                let write = SealWrite {
+                    previous_status: status_of(&seal.name).filter(|status| *status != VerificationStatus::Intact),
+                    ..SealWrite::event(SealEvent::Resealed)
+                };
+                self::seal(stores, id, seal, write).await?;
+            }
+        }
         Operation::Delete => {
             if let Some(id) = id {
                 for seal in &targets {

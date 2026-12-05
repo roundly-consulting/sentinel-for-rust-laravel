@@ -26,6 +26,14 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         })
         .await?;
     tx.schema()
+        .create("trashables", |table| {
+            table.id();
+            table.string("number");
+            table.timestamp("deleted_at").nullable();
+            table.timestamps();
+        })
+        .await?;
+    tx.schema()
         .create("notes", |table| {
             table.id();
             table.string("body");

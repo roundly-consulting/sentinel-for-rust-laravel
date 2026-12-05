@@ -6,3 +6,4 @@ pub mod middleware;
 pub mod problem;
 pub mod sf;
 pub mod signatures;
+pub mod verified;

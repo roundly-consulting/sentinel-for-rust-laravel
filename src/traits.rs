@@ -166,3 +166,50 @@ where
         .await?;
     Ok(())
 }
+
+/// Soft-deletes a sealed model (PHP: `delete()` on a model with `SoftDeletes`): `write` sets the
+/// deleted-at column ([`Sealable::DELETED_AT`]), and the auto seals that cover it, `updated_at`
+/// or a computed field are re-sealed in the same transaction. A row that isn't intact is never
+/// re-sealed. Restore with [`save`]. Returns the row as stored.
+///
+/// # Errors
+///
+/// The write's own error, or a key problem.
+pub async fn trash<M, W, F>(model: &M, write: W) -> Result<M, SentinelError>
+where
+    M: Sealable,
+    W: FnOnce() -> F + Send + 'static,
+    F: Future<Output = Result<(), SentinelError>> + Send + 'static,
+{
+    let id = reference(model).and_then(|_| key_of(model))?;
+    api()
+        .await?
+        .persist(
+            M::META.morph,
+            Some(id),
+            PersistOperation::SoftDelete,
+            Box::new(move || Box::pin(async move { write().await.map(|()| Some(id)) })),
+        )
+        .await?;
+    reload::<M>(id, false).await?.ok_or(SentinelError::RowVanished {
+        kind: M::META.morph.to_owned(),
+        id,
+    })
+}
+
+/// Loads the row `id` of `M` and verifies its `verify_on_retrieve` seals (PHP verifies on
+/// Eloquent's `retrieved` event; Laravel Rust has no such event, so load sealed models that need
+/// it through here, e.g. from a `RouteModel::find`). A seal that isn't intact is reported and,
+/// under the `throw` reaction, fails the load. `None`: no such row.
+///
+/// # Errors
+///
+/// `TamperedModel` under the `throw` reaction, or a database failure.
+pub async fn retrieve<M: Sealable>(id: i64) -> Result<Option<M>, SentinelError> {
+    register::<M>();
+    let Some(model) = reload::<M>(id, false).await? else {
+        return Ok(None);
+    };
+    api().await?.retrieved(&reference(&model)?).await?;
+    Ok(Some(model))
+}

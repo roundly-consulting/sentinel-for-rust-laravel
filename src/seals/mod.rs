@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::canonical::{Raw, SealType};
 use crate::config::SentinelConfig;
-use crate::enums::{Algorithm, SealEvent, TamperedWritePolicy, VerificationContext, VerificationStatus};
+use crate::enums::{Algorithm, Reaction, SealEvent, TamperedWritePolicy, VerificationContext, VerificationStatus};
 use crate::error::SentinelError;
 use crate::support::identifiers;
 
@@ -31,6 +31,10 @@ pub type Scope<M> = fn(&M) -> Option<String>;
 /// }
 /// ```
 pub trait Sealable: Model {
+    /// The soft-delete column (PHP's `getDeletedAtColumn()`): a soft delete through
+    /// [`crate::trash`] writes it, and the seals that cover it are re-sealed.
+    const DELETED_AT: &'static str = "deleted_at";
+
     /// Declares the model's seals (the first one is the default).
     fn seals(seals: &mut Seals<Self>);
 }
@@ -68,6 +72,7 @@ pub struct SealDefinition<M> {
     field_tags: Option<bool>,
     scope: Option<Scope<M>>,
     on_tampered_write: Option<TamperedWritePolicy>,
+    retrieve: Retrieve,
     problems: Vec<String>,
 }
 
@@ -85,6 +90,7 @@ impl<M> SealDefinition<M> {
             field_tags: None,
             scope: None,
             on_tampered_write: None,
+            retrieve: Retrieve::Off,
             problems: Vec::new(),
         }
     }
@@ -238,11 +244,25 @@ impl<M> SealDefinition<M> {
         self
     }
 
+    /// Verify the seal whenever the model is loaded through [`crate::retrieve`] (PHP's
+    /// `verifyOnRetrieve()`); `reaction` overrides `SENTINEL_RETRIEVE_REACTION`.
+    pub const fn verify_on_retrieve(&mut self, reaction: Option<Reaction>) -> &mut Self {
+        self.retrieve = Retrieve::On(reaction);
+        self
+    }
+
     /// What a write to a tampered row does (`SENTINEL_ON_TAMPERED_WRITE` otherwise).
     pub const fn on_tampered_write(&mut self, policy: TamperedWritePolicy) -> &mut Self {
         self.on_tampered_write = Some(policy);
         self
     }
+}
+
+/// Whether a seal is verified on retrieve, and with which reaction (`None`: the configured one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retrieve {
+    Off,
+    On(Option<Reaction>),
 }
 
 /// One field of a compiled seal.
@@ -265,6 +285,8 @@ pub(crate) struct Compiled<M> {
     pub field_tags: bool,
     pub scope: Option<Scope<M>>,
     pub policy: TamperedWritePolicy,
+    /// Verified on retrieve, with this reaction (`None`: the configured one).
+    pub retrieve: Retrieve,
 }
 
 impl<M> Compiled<M> {
@@ -425,6 +447,7 @@ pub(crate) fn compile<M: Sealable>(config: &SentinelConfig) -> Result<Vec<Compil
             policy: declared
                 .on_tampered_write
                 .unwrap_or_else(|| config.tampered_write_policy()),
+            retrieve: declared.retrieve,
         });
     }
     if problems.is_empty() {

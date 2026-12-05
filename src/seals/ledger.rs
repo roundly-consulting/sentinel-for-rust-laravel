@@ -17,7 +17,7 @@ use crate::error::SentinelError;
 use crate::events::{AnchorPublishFailed, LedgerCheckpointed, LedgerIntegrityViolated, fire};
 use crate::keys::{SealingKey, signers};
 use crate::stores::KeyStores;
-use crate::support::{clock, int_key};
+use crate::support::{clock, int_key, on_connection};
 
 /// Retries of a checkpoint run that raced another one.
 const CHECKPOINT_ATTEMPTS: u32 = 25;
@@ -405,8 +405,10 @@ pub struct CheckpointResult {
 
 /// The name the ledger's connection goes by (anchors key on it).
 pub(crate) fn connection_name() -> String {
-    laravel::context::Context::current()
-        .map_or_else(|| "default".to_owned(), |_| laravel::config().database.default.clone())
+    laravel::context::Context::current().map_or_else(
+        || "default".to_owned(),
+        |_| laravel::db::manager().default_connection_name(),
+    )
 }
 
 /// The newest checkpoint.
@@ -682,25 +684,81 @@ pub struct AnchorPublication {
 const CACHE_LIFETIME: std::time::Duration = std::time::Duration::from_hours(87600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Anchor {
+enum BuiltinAnchor {
     Cache,
     Filesystem,
     Log,
 }
 
-impl Anchor {
-    fn named(name: &str) -> Result<Self, SentinelError> {
-        match name {
-            "cache" => Ok(Self::Cache),
-            "filesystem" => Ok(Self::Filesystem),
-            "log" => Ok(Self::Log),
-            _ => Err(SentinelError::config(
-                format!("ledger.anchors.{name}"),
-                "a known anchor (cache, filesystem or log)",
-            )),
+/// A configured anchor: built in, or one a host registered.
+enum ResolvedAnchor {
+    Builtin(BuiltinAnchor),
+    Custom(std::sync::Arc<dyn crate::drivers::Anchor>),
+}
+
+impl ResolvedAnchor {
+    fn named(config: &SentinelConfig, name: &str) -> Result<Self, SentinelError> {
+        Ok(match name {
+            "cache" => Self::Builtin(BuiltinAnchor::Cache),
+            "filesystem" => Self::Builtin(BuiltinAnchor::Filesystem),
+            "log" => Self::Builtin(BuiltinAnchor::Log),
+            _ => Self::Custom(config.drivers.build_anchor(name)?),
+        })
+    }
+
+    fn write_only(&self) -> bool {
+        match self {
+            Self::Builtin(anchor) => *anchor == BuiltinAnchor::Log,
+            Self::Custom(anchor) => anchor.write_only(),
         }
     }
 
+    async fn latest(&self, config: &SentinelConfig, connection: &str) -> Result<Option<AnchorPayload>, AnchorError> {
+        match self {
+            Self::Builtin(anchor) => anchor.latest(config, connection).await,
+            Self::Custom(anchor) => anchor
+                .latest(connection)
+                .await
+                .map_err(|error| AnchorError::Unreachable(error.to_string())),
+        }
+    }
+
+    async fn publish(&self, config: &SentinelConfig, payload: &AnchorPayload) -> Result<(), String> {
+        match self {
+            Self::Builtin(anchor) => anchor.publish(config, payload).await,
+            Self::Custom(anchor) => anchor.publish(payload).await.map_err(|error| error.to_string()),
+        }
+    }
+}
+
+/// Reads the anchor `name` back for `connection`: `Err` with why when it can't be.
+pub(crate) async fn anchor_latest(
+    config: &SentinelConfig,
+    name: &str,
+    connection: &str,
+) -> Result<Result<(), String>, SentinelError> {
+    let anchor = ResolvedAnchor::named(config, name)?;
+    Ok(match anchor.latest(config, connection).await {
+        Ok(_) => Ok(()),
+        Err(AnchorError::Invalid(error) | AnchorError::Unreachable(error)) => Err(error),
+    })
+}
+
+async fn anchor_cache_get(config: &SentinelConfig, key: &str) -> laravel::Result<Option<String>> {
+    match &config.anchor_cache_store {
+        Some(store) => laravel::cache::store(store)?.get::<String>(key).await,
+        None => laravel::cache::get::<String>(key).await,
+    }
+}
+
+async fn anchor_cache_put(config: &SentinelConfig, key: &str, json: String) -> laravel::Result<()> {
+    match &config.anchor_cache_store {
+        Some(store) => laravel::cache::store(store)?.put(key, json, CACHE_LIFETIME).await,
+        None => laravel::cache::put(key, json, CACHE_LIFETIME).await,
+    }
+}
+
+impl BuiltinAnchor {
     fn directory(config: &SentinelConfig, connection: &str) -> String {
         let safe = !connection.is_empty()
             && connection.len() <= 64
@@ -721,7 +779,7 @@ impl Anchor {
     async fn latest(self, config: &SentinelConfig, connection: &str) -> Result<Option<AnchorPayload>, AnchorError> {
         let stored = match self {
             Self::Log => return Ok(None),
-            Self::Cache => laravel::cache::get::<String>(&format!("{}:{connection}", config.anchor_cache_key))
+            Self::Cache => anchor_cache_get(config, &format!("{}:{connection}", config.anchor_cache_key))
                 .await
                 .map_err(|error| AnchorError::Unreachable(error.to_string()))?,
             Self::Filesystem => {
@@ -763,7 +821,7 @@ impl Anchor {
             }
             Self::Cache => {
                 let key = format!("{}:{}", config.anchor_cache_key, payload.connection);
-                laravel::cache::put(&key, json, CACHE_LIFETIME)
+                anchor_cache_put(config, &key, json)
                     .await
                     .map_err(|error| format!("anchor [cache] could not write [{key}]: {error}"))
             }
@@ -802,7 +860,7 @@ pub(crate) async fn publish(
 ) -> Result<Vec<AnchorPublication>, SentinelError> {
     let mut publications = Vec::new();
     for name in config.anchor_names() {
-        let anchor = Anchor::named(&name)?;
+        let anchor = ResolvedAnchor::named(config, &name)?;
         let outcome: Result<bool, String> = async {
             let latest = match anchor.latest(config, &payload.connection).await {
                 Ok(latest) => latest,
@@ -812,7 +870,7 @@ pub(crate) async fn publish(
                 guard(&name, held).await?;
             }
             let lagging = match &latest {
-                None => anchor != Anchor::Log,
+                None => !anchor.write_only(),
                 Some(held) => held.seq < payload.seq,
             };
             if only_lagging && !lagging {
@@ -992,9 +1050,48 @@ impl Run<'_> {
     }
 }
 
-/// Verifies the ledger: checkpoints, the chain, entry MACs, anchors, the backlog, orphans and
-/// (with `entities`) every head against its row and seal.
+/// Verifies the ledger of every connection in `ledger_connections` (PHP: a null connection in
+/// `LedgerVerifyOptions`), one after the other, into one report.
 pub(crate) async fn verify(stores: &KeyStores, options: &LedgerVerifyOptions) -> Result<LedgerReport, SentinelError> {
+    let mut report = LedgerReport {
+        checkpoints: 0,
+        entries: 0,
+        anchors_checked: 0,
+        findings: Vec::new(),
+    };
+    let mut manual_matched = false;
+    for connection in &stores.config().ledger_connections {
+        let connection = connection.as_deref().filter(|name| !name.trim().is_empty());
+        let name = on_connection(connection, || async { connection_name() }).await;
+        let mut scoped = options.clone();
+        scoped.manual_anchor = options.manual_anchor.clone().filter(|manual| manual.connection == name);
+        manual_matched |= scoped.manual_anchor.is_some();
+        let one = on_connection(connection, || verify_one(stores, &scoped)).await?;
+        report.checkpoints += one.checkpoints;
+        report.entries += one.entries;
+        report.anchors_checked += one.anchors_checked;
+        report.findings.extend(one.findings);
+    }
+    if let Some(manual) = &options.manual_anchor
+        && !manual_matched
+    {
+        report.findings.push(LedgerFinding {
+            kind: LedgerFindingKind::AnchorInvalid,
+            seq: Some(manual.seq),
+            entry_id: None,
+            sealable_type: None,
+            sealable_id: None,
+            seal: None,
+            detail: "manual anchor names an unverified connection".to_owned(),
+            connection: Some(manual.connection.clone()),
+        });
+    }
+    Ok(report)
+}
+
+/// Verifies the ledger of the current connection: checkpoints, the chain, entry MACs, anchors,
+/// the backlog, orphans and (with `entities`) every head against its row and seal.
+async fn verify_one(stores: &KeyStores, options: &LedgerVerifyOptions) -> Result<LedgerReport, SentinelError> {
     let config = stores.config();
     let mut run = Run {
         config,
@@ -1008,13 +1105,11 @@ pub(crate) async fn verify(stores: &KeyStores, options: &LedgerVerifyOptions) ->
     let chunk = options.chunk.max(1);
     let tail = verify_checkpoints(stores, &mut run, chunk).await?;
     for name in config.anchor_names() {
-        let anchor = Anchor::named(&name)?;
+        let anchor = ResolvedAnchor::named(config, &name)?;
         let latest = anchor.latest(config, &run.connection).await;
         check_anchor(stores, &name, latest, tail.as_ref(), &mut run).await?;
     }
-    if let Some(manual) = &options.manual_anchor
-        && manual.connection == run.connection
-    {
+    if let Some(manual) = &options.manual_anchor {
         check_anchor(stores, "manual", Ok(Some(manual.clone())), tail.as_ref(), &mut run).await?;
     }
     pending(stores, &mut run, chunk).await?;
@@ -1034,17 +1129,6 @@ pub(crate) async fn verify(stores: &KeyStores, options: &LedgerVerifyOptions) ->
             findings: violations,
         })
         .await;
-    }
-    if let Some(manual) = &options.manual_anchor
-        && manual.connection != run.connection
-    {
-        run.connection.clone_from(&manual.connection);
-        run.add(
-            LedgerFindingKind::AnchorInvalid,
-            "manual anchor names an unverified connection".to_owned(),
-            Some(manual.seq),
-            None,
-        );
     }
     Ok(LedgerReport {
         checkpoints: run.checkpoints,

@@ -151,3 +151,106 @@ pub fn int_key(key: &package_toolkit_for_rust_laravel::reference::RefKey) -> Res
         }),
     }
 }
+
+/// Runs the work `make` builds with `connection` (when set) as the default connection: the key,
+/// idempotency and nonce tables live on `SENTINEL_DB_CONNECTION` (PHP's
+/// `Settings::keyConnection()`), seals and ledger rows on their model's.
+///
+/// `make` runs inside the scope on purpose: the query builder resolves its connection when a
+/// query is built (`count()`, `first()`, `db::transaction(…)`), not when it is awaited.
+pub(crate) async fn on_connection<F, Fut>(connection: Option<&str>, make: F) -> Fut::Output
+where
+    F: FnOnce() -> Fut,
+    Fut: IntoFuture,
+{
+    match connection {
+        // Boxed: the wrapped work is often a whole write path, too large to nest by value.
+        Some(name) => {
+            laravel::db::using_connection(name.to_owned(), async move { Box::pin(make().into_future()).await }).await
+        }
+        None => Box::pin(make().into_future()).await,
+    }
+}
+
+/// The connection of the key, idempotency and nonce tables (`None`: the default one).
+pub(crate) fn tables_connection() -> Option<String> {
+    laravel::config()
+        .section::<crate::config::SentinelConfig>()
+        .connection
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+}
+
+/// PHP's `json_encode($value, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)`: members in the given
+/// order, four-space indents, and every non-ASCII character as a `\uXXXX` escape (what Laravel's
+/// JSON error responses and `sentinel:check --json` print).
+pub mod php_json {
+    use std::fmt::Write as _;
+
+    use crate::canonical::Jv;
+
+    /// Encodes `value` the way PHP would.
+    pub fn pretty(value: &Jv) -> String {
+        let mut out = String::new();
+        write(value, 0, &mut out);
+        out
+    }
+
+    fn write(value: &Jv, depth: usize, out: &mut String) {
+        let indent = |out: &mut String, depth: usize| out.push_str(&"    ".repeat(depth));
+        match value {
+            Jv::Null => out.push_str("null"),
+            Jv::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+            Jv::Int(number) => out.push_str(&number.to_string()),
+            Jv::Float(number) => out.push_str(&crate::canonical::number(*number).unwrap_or_else(|_| "0".to_owned())),
+            Jv::Str(text) => string(text, out),
+            Jv::List(items) if items.is_empty() => out.push_str("[]"),
+            Jv::Object(members) if members.is_empty() => out.push_str("{}"),
+            Jv::List(items) => {
+                out.push_str("[\n");
+                for (position, item) in items.iter().enumerate() {
+                    indent(out, depth + 1);
+                    write(item, depth + 1, out);
+                    out.push_str(if position + 1 < items.len() { ",\n" } else { "\n" });
+                }
+                indent(out, depth);
+                out.push(']');
+            }
+            Jv::Object(members) => {
+                out.push_str("{\n");
+                for (position, (name, member)) in members.iter().enumerate() {
+                    indent(out, depth + 1);
+                    string(name, out);
+                    out.push_str(": ");
+                    write(member, depth + 1, out);
+                    out.push_str(if position + 1 < members.len() { ",\n" } else { "\n" });
+                }
+                indent(out, depth);
+                out.push('}');
+            }
+        }
+    }
+
+    fn string(text: &str, out: &mut String) {
+        out.push('"');
+        for character in text.chars() {
+            match character {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{c}' => out.push_str("\\f"),
+                ' '..='~' => out.push(character),
+                _ => {
+                    let mut units = [0_u16; 2];
+                    for unit in character.encode_utf16(&mut units) {
+                        let _ = write!(out, "\\u{unit:04x}");
+                    }
+                }
+            }
+        }
+        out.push('"');
+    }
+}

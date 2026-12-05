@@ -337,21 +337,28 @@ async fn transactional(
     let kept = Arc::clone(&slot);
     let settings = config.clone();
     let claim = owned.clone();
-    let outcome = db::transaction(async move |_| {
-        let response = next.run(request).await;
-        if !storable(&settings, response.status().as_u16()) {
-            *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some((response, true));
-            return Err(laravel::Error::msg("sentinel: response not stored"));
-        }
-        let (response, snapshot) = snapshot(&settings, response).await;
-        if !idempotency::complete(&settings, &claim, &snapshot).await? {
-            let lost = Problem::idempotency(IdempotencyRejection::InProgress, Some(1)).response(&settings);
-            *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some((respond(lost), false));
-            return Err(laravel::Error::msg("sentinel: idempotency claim lost"));
-        }
-        Ok(response)
-    })
-    .await;
+    // The handler and the record share the idempotency table's connection (PHP:
+    // `(new IdempotencyKey)->getConnection()->transaction(…)`).
+    let connection = match crate::support::tables_connection() {
+        Some(name) => db::connection(&name)?,
+        None => db::manager().default_connection()?,
+    };
+    let outcome = connection
+        .transaction(async move |_| {
+            let response = next.run(request).await;
+            if !storable(&settings, response.status().as_u16()) {
+                *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some((response, true));
+                return Err(laravel::Error::msg("sentinel: response not stored"));
+            }
+            let (response, snapshot) = snapshot(&settings, response).await;
+            if !idempotency::complete(&settings, &claim, &snapshot).await? {
+                let lost = Problem::idempotency(IdempotencyRejection::InProgress, Some(1)).response(&settings);
+                *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some((respond(lost), false));
+                return Err(laravel::Error::msg("sentinel: idempotency claim lost"));
+            }
+            Ok(response)
+        })
+        .await;
     let signal = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
     match (outcome, signal) {
         (Ok(response), _) => Ok(response),

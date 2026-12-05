@@ -10,12 +10,13 @@ use package_toolkit_for_rust_laravel::reference::ModelRef;
 use crate::actions::idempotency::JsonCallback;
 use crate::actions::seals::SealedWrite;
 use crate::contract::SentinelApi;
+use crate::data::health::HealthReport;
 use crate::data::keys::{GenerateKey, GeneratedKey, ImportKey, RevokeKey, RotateKey, RotationResult};
 use crate::data::seals::{
     AcknowledgeTampering, BaselineOptions, PersistOperation, PruneOptions, PruneResult, ResealOptions, ResealReport,
     ScanOptions, ScanReport, SealRequest, VerificationReport,
 };
-use crate::enums::Algorithm;
+use crate::enums::{Algorithm, VerificationContext};
 use crate::error::SentinelError;
 use crate::http::components::Message;
 use crate::http::signatures::{SigningOptions, VerifiedSignature};
@@ -48,6 +49,10 @@ pub enum Call {
     Baselined(String),
     /// `checkpoint`.
     Checkpointed,
+    /// `retrieved` (a model loaded through `retrieve`).
+    Retrieved(ModelRef),
+    /// `check`.
+    Checked,
     /// `verify_ledger`.
     LedgerVerified,
     /// `generate_key` (ring).
@@ -211,6 +216,43 @@ impl SentinelApi for SentinelFake {
     async fn verify_all(&self, model: &ModelRef) -> Result<VerificationReport, SentinelError> {
         self.record(Call::Verified(model.clone()));
         self.inner.verify_all(model).await
+    }
+
+    async fn verify_in(
+        &self,
+        context: VerificationContext,
+        model: &ModelRef,
+        seal: Option<&str>,
+    ) -> Result<VerificationResult, SentinelError> {
+        self.record(Call::Verified(model.clone()));
+        self.inner.verify_in(context, model, seal).await
+    }
+
+    async fn verify_all_in(
+        &self,
+        context: VerificationContext,
+        model: &ModelRef,
+    ) -> Result<VerificationReport, SentinelError> {
+        self.record(Call::Verified(model.clone()));
+        self.inner.verify_all_in(context, model).await
+    }
+
+    async fn retrieved(&self, model: &ModelRef) -> Result<(), SentinelError> {
+        self.record(Call::Retrieved(model.clone()));
+        self.inner.retrieved(model).await
+    }
+
+    async fn inspect_values(
+        &self,
+        model: &ModelRef,
+        seal: Option<&str>,
+    ) -> Result<Option<Vec<(String, String)>>, SentinelError> {
+        self.inner.inspect_values(model, seal).await
+    }
+
+    async fn check(&self) -> Result<HealthReport, SentinelError> {
+        self.record(Call::Checked);
+        self.inner.check().await
     }
 
     async fn verify_many(&self, models: &[ModelRef], seal: Option<&str>) -> Result<VerificationReport, SentinelError> {
