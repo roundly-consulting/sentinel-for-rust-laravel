@@ -62,7 +62,9 @@ impl SentinelManager {
     }
 
     async fn policy() -> sealables::Policy {
-        laravel::resolve::<dyn AcknowledgementPolicy>().await.ok()
+        package_toolkit_for_rust_laravel::app::resolve::<dyn AcknowledgementPolicy>()
+            .await
+            .ok()
     }
 
     fn target(model: &ModelRef) -> Result<(sealables::Ops, i64), SentinelError> {
@@ -393,5 +395,16 @@ impl SentinelApi for SentinelManager {
 
     async fn prune(&self, options: PruneOptions) -> Result<PruneResult, SentinelError> {
         Prune.execute(options).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SentinelManager;
+
+    #[tokio::test]
+    async fn outside_an_application_there_is_no_acknowledgement_policy() {
+        // `laravel::resolve` panics without an application; the toolkit's resolve errors instead.
+        assert!(SentinelManager::policy().await.is_none());
     }
 }
