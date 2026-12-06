@@ -47,6 +47,8 @@ jobs:
 
       - name: Execute tests
         working-directory: ${{ github.event.repository.name }}
+        # No debug info: ~30 test binaries with it fill the runner's disk.
+        env: { CARGO_PROFILE_DEV_DEBUG: "0" }
         run: cargo test --workspace --features "$FEATURES"
 
   coverage:
