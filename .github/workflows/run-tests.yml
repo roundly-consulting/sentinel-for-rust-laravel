@@ -90,6 +90,11 @@ jobs:
         working-directory: ${{ github.event.repository.name }}
         run: cargo llvm-cov --workspace --features "$FEATURES" --fail-under-lines 90
 
+      # The instrumented build fills the runner's disk; the doctests build their own.
+      - name: Free the coverage build
+        working-directory: ${{ github.event.repository.name }}
+        run: rm -rf target/llvm-cov-target
+
       # llvm-cov skips doctests: compile and run the doc examples too.
       - name: Doctests
         working-directory: ${{ github.event.repository.name }}
