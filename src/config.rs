@@ -553,10 +553,14 @@ pub const FREQUENCIES: &[&str] = &[
 ];
 
 impl SentinelConfig {
-    /// The current settings.
+    /// The current settings; the defaults outside a running application, never a panic.
     #[must_use]
     pub fn current() -> Self {
-        laravel::config().section::<Self>().clone()
+        if package_toolkit_for_rust_laravel::app::is_running() {
+            laravel::config().section::<Self>().clone()
+        } else {
+            Self::default()
+        }
     }
 
     /// A ring's settings.
@@ -869,6 +873,12 @@ fn validate_stores(config: &SentinelConfig) -> Result<(), SentinelError> {
         return Err(SentinelError::config(
             "verification.retrieve_reaction",
             "must be throw or report",
+        ));
+    }
+    if !(1..=100_000).contains(&config.ledger_batch_size) {
+        return Err(SentinelError::config(
+            "ledger.batch_size",
+            "must be an integer between 1 and 100000",
         ));
     }
     if config.ledger_connections.is_empty() {

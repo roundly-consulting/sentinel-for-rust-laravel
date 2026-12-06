@@ -32,8 +32,10 @@ Requires Rust 1.99 and Laravel Rust 0.2.
 
 ```bash
 cargo add sentinel-for-rust-laravel
-cargo add package-toolkit-for-rust-laravel   # ModelRef, async_trait and Secret in the docs' samples
 ```
+
+`ModelRef`, `RefKey`, `Secret` and `async_trait` are re-exported at the crate root, so the toolkit
+needs no line of its own.
 
 The crate's `sqlite`, `postgres` and `mysql` features are for its standalone builds, tests and
 docs.rs only: your app's own `laravel-rust` driver feature (`database-postgres`, `database-mysql` or

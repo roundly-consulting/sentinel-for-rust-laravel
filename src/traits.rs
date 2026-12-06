@@ -17,9 +17,10 @@ use crate::seals::{AcknowledgementResult, SealResult, Sealable, VerificationResu
 ///
 /// # Errors
 ///
-/// The provider isn't registered.
+/// [`NoApplication`](package_toolkit_for_rust_laravel::app::NoApplication) outside a running
+/// application, or when the provider isn't registered.
 pub async fn sentinel() -> laravel::Result<Inject<dyn SentinelApi>> {
-    laravel::resolve::<dyn SentinelApi>().await
+    package_toolkit_for_rust_laravel::app::resolve::<dyn SentinelApi>().await
 }
 
 async fn api() -> Result<Inject<dyn SentinelApi>, SentinelError> {

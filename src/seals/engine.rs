@@ -69,7 +69,9 @@ pub(crate) fn column<M: Model>(model: &M, column: &str) -> Option<Raw> {
 pub(crate) fn key_of<M: Model>(model: &M) -> Result<i64, SentinelError> {
     match column(model, M::META.key.name()) {
         Some(Raw::Int(id)) => Ok(id),
-        Some(Raw::Str(id)) => id.parse().map_err(|_| not_persisted::<M>("sealed")),
+        Some(Raw::Str(id)) => {
+            package_toolkit_for_rust_laravel::reference::parse_int_key(&id).ok_or_else(|| not_persisted::<M>("sealed"))
+        }
         _ => Err(not_persisted::<M>("sealed")),
     }
 }

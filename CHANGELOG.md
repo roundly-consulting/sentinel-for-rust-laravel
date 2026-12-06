@@ -29,6 +29,7 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
   `sentinel:reseal --upgrade-format`.
 - `verify_request_signature_deferred` + `commit_signature_nonce` (`DeferredSignature`), PHP's
   deferred verify.
+- `ModelRef`, `RefKey`, `Secret` and `async_trait` are re-exported, so hosts need no toolkit line.
 
 ### Changed
 
@@ -48,6 +49,13 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 
 ### Fixed
 
+- `--batch`, `--chunk`, `--limit` and `--max-findings` are range-checked as in PHP (`--batch` and
+  `--chunk` 1–100000, `--max-findings` 0–1000000): anything else exits 2 before any work. The
+  checkpoint action and the boot check refuse a batch size outside 1–100000 too.
+- `sentinel()` returns an error outside a running application, and `SentinelConfig::current()`
+  gives the defaults there, instead of panicking.
+- Integer keys parsed from text (owners, route segments, `--owner-id`, inspect ids) must be
+  canonical: `"05"`, `"+5"` and `" 5"` are refused.
 - Key rotation runs in one transaction under the ring lock (pg advisory lock, MySQL `GET_LOCK`):
   racing rotations leave one signer, and a rotation that fails part-way stores nothing.
 - Rotating a ring whose key a custom driver holds is refused (`CustomKeyDriver`) instead of

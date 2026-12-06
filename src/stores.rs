@@ -642,9 +642,8 @@ pub(crate) fn identity_of(row: &Key) -> EnvelopeIdentity<'_> {
 fn owner_columns(owner: Option<&str>) -> Result<(Option<String>, Option<i64>), SentinelError> {
     match owner.and_then(|owner| owner.rsplit_once(':')) {
         Some((kind, id)) => {
-            let id = id
-                .parse::<i64>()
-                .map_err(|_| SentinelError::config("owner", "an integer model key"))?;
+            let id = package_toolkit_for_rust_laravel::reference::parse_int_key(id)
+                .ok_or_else(|| SentinelError::config("owner", "an integer model key"))?;
             Ok((Some(kind.to_owned()), Some(id)))
         }
         None => Ok((None, None)),

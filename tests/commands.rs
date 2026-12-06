@@ -258,3 +258,50 @@ async fn a_key_in_use_is_not_retired_without_force(app: Application) -> laravel:
         .assert_error_output_contains("still use key");
     Ok(())
 }
+
+/// PHP's `intOption`: `--batch` and `--chunk` take 1–100000, `--max-findings` 0–1000000 and
+/// `--limit` 1 or more, as plain digits; anything else is refused with exit 2 before any work.
+#[laravel::test(app = common::sealing)]
+async fn integer_options_are_range_checked(app: Application) -> laravel::Result<()> {
+    register::<Invoice>();
+    for (command, option) in [
+        ("sentinel:checkpoint --batch=0", "batch"),
+        ("sentinel:checkpoint --batch=100001", "batch"),
+        ("sentinel:checkpoint --batch=abc", "batch"),
+        ("sentinel:checkpoint --batch=+5", "batch"),
+        ("sentinel:verify --chunk=0", "chunk"),
+        ("sentinel:verify --chunk=100001", "chunk"),
+        ("sentinel:verify --limit=0", "limit"),
+        ("sentinel:verify --max-findings=1000001", "max-findings"),
+        ("sentinel:reseal invoice --chunk=0", "chunk"),
+        (
+            "sentinel:seal-missing invoice --reason=baseline --chunk=100001",
+            "chunk",
+        ),
+    ] {
+        app.command(command)
+            .await
+            .assert_exit_code(2)
+            .assert_error_output_contains(&format!("The option [--{option}] must be an integer between"));
+    }
+    app.command("sentinel:checkpoint --batch=100000")
+        .await
+        .assert_successful();
+    app.command("sentinel:verify --chunk=100000 --max-findings=0 --allow-empty")
+        .await
+        .assert_successful();
+    Ok(())
+}
+
+/// The action refuses a batch size outside 1–100000 itself (PHP's `CreateCheckpointAction`).
+#[laravel::test(app = common::sealing)]
+async fn the_checkpoint_refuses_a_batch_outside_the_range(_app: Application) -> laravel::Result<()> {
+    for size in [0, 100_001] {
+        let error = sentinel().await?.checkpoint(Some(size)).await.err();
+        assert_eq!(
+            error.map(|error| error.to_string()).as_deref(),
+            Some("Configuration value [sentinel.ledger.batch_size] must be between 1 and 100000.")
+        );
+    }
+    Ok(())
+}

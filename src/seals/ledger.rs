@@ -430,7 +430,13 @@ pub(crate) async fn checkpoint(
     batch_size: Option<usize>,
 ) -> Result<Option<CheckpointResult>, SentinelError> {
     let config = stores.config();
-    let size = batch_size.unwrap_or(config.ledger_batch_size).max(1);
+    let size = batch_size.unwrap_or(config.ledger_batch_size);
+    if !(1..=100_000).contains(&size) {
+        return Err(SentinelError::config(
+            "ledger.batch_size",
+            "must be between 1 and 100000",
+        ));
+    }
     let connection = connection_name();
     let mut attempt = 0;
     let made = loop {

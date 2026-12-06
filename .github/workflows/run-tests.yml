@@ -90,6 +90,11 @@ jobs:
         working-directory: ${{ github.event.repository.name }}
         run: cargo llvm-cov --workspace --features "$FEATURES" --fail-under-lines 90
 
+      # llvm-cov skips doctests: compile and run the doc examples too.
+      - name: Doctests
+        working-directory: ${{ github.event.repository.name }}
+        run: cargo test --doc --workspace --features "$FEATURES"
+
   # Real-engine leg: the same tests on PostgreSQL.
   test-pgsql:
     name: PostgreSQL

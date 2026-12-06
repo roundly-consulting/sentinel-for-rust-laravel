@@ -34,9 +34,9 @@ fn lookup<M: Sealable>(value: String) -> Pin<Box<dyn Future<Output = Result<Opti
             query = query.connection(connection);
         }
         let query = if M::META.route_key == key {
-            match value.parse::<i64>() {
-                Ok(id) => query.filter(db::col(key).eq(id)),
-                Err(_) => return Ok(None),
+            match package_toolkit_for_rust_laravel::reference::parse_int_key(&value) {
+                Some(id) => query.filter(db::col(key).eq(id)),
+                None => return Ok(None),
             }
         } else {
             query.filter(db::col(M::META.route_key).eq(value))
@@ -250,9 +250,9 @@ impl<M: Sealable> Intact<M> {
             query = query.connection(connection);
         }
         let query = if column == M::META.key.name() {
-            match text.parse::<i64>() {
-                Ok(id) => query.filter(db::col(column).eq(id)),
-                Err(_) => return Ok(None),
+            match package_toolkit_for_rust_laravel::reference::parse_int_key(&text) {
+                Some(id) => query.filter(db::col(column).eq(id)),
+                None => return Ok(None),
             }
         } else {
             query.filter(db::col(column).eq(text))

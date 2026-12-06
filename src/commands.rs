@@ -20,6 +20,23 @@ use crate::traits::sentinel;
 /// The largest key file `sentinel:key:import` reads.
 const MAX_KEY_FILE: u64 = 64 * 1024;
 
+/// An integer option as PHP's `intOption` reads it: absent or blank is `None`; otherwise 1 to 18
+/// plain digits within `minimum..=maximum`, else "The option [--name] must be an integer between
+/// …" (exit 2, before any work).
+fn int_option(name: &str, value: Option<&str>, minimum: u64, maximum: u64) -> Result<Option<usize>, String> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let number = (value.len() <= 18 && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| value.parse::<u64>().ok())
+        .flatten()
+        .filter(|number| (minimum..=maximum).contains(number))
+        .and_then(|number| usize::try_from(number).ok());
+    number
+        .map(Some)
+        .ok_or_else(|| format!("The option [--{name}] must be an integer between {minimum} and {maximum}."))
+}
+
 /// A string option as PHP reads it: blank is absent.
 fn text(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
@@ -42,9 +59,9 @@ fn at(value: Option<String>) -> Result<Option<Timestamp>, String> {
 
 fn owner(kind: Option<String>, id: Option<String>) -> Option<ModelRef> {
     let (kind, id) = (text(kind)?, text(id)?);
-    Some(match id.parse::<i64>() {
-        Ok(id) => ModelRef::new(kind, id),
-        Err(_) => ModelRef::new(kind, id),
+    Some(match package_toolkit_for_rust_laravel::reference::parse_int_key(&id) {
+        Some(id) => ModelRef::new(kind, id),
+        None => ModelRef::new(kind, id),
     })
 }
 
@@ -116,14 +133,21 @@ fn fail(console: &mut Console, error: SentinelError) -> laravel::Result<u8> {
 /// Checkpoint the ledger and publish the newest checkpoint to the anchors.
 #[command("sentinel:checkpoint")]
 pub async fn checkpoint(
-    /// Ledger entries per checkpoint (default: the `ledger_batch_size` setting).
+    /// Ledger entries per checkpoint, 1–100000 (default: the `ledger_batch_size` setting).
     #[arg(long)]
-    batch: Option<usize>,
+    batch: Option<String>,
     /// Connections to checkpoint (default: `ledger_connections`).
     #[arg(long)]
     connection: Vec<String>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
+    let batch = match int_option("batch", batch.as_deref(), 1, 100_000) {
+        Ok(batch) => batch,
+        Err(message) => {
+            console.error(message);
+            return Ok(2);
+        }
+    };
     let connections: Vec<Option<String>> = if connection.is_empty() {
         SentinelConfig::current().ledger_connections
     } else {
@@ -190,12 +214,12 @@ pub async fn verify(
     /// Only this seal.
     #[arg(long)]
     seal: Option<String>,
-    /// Rows per chunk.
-    #[arg(long, default_value_t = 500)]
-    chunk: usize,
+    /// Rows per chunk, 1–100000 (default 500).
+    #[arg(long)]
+    chunk: Option<String>,
     /// At most this many rows in total.
     #[arg(long)]
-    limit: Option<usize>,
+    limit: Option<String>,
     /// Also verify checkpoints, anchors and every entity's ledger head.
     #[arg(long)]
     ledger: bool,
@@ -211,9 +235,9 @@ pub async fn verify(
     /// Statuses or ledger findings that fail the run (default: every failure and violation).
     #[arg(long)]
     fail_on: Vec<String>,
-    /// List at most this many findings.
-    #[arg(long, default_value_t = 1000)]
-    max_findings: usize,
+    /// List at most this many findings, 0–1000000 (default 1000).
+    #[arg(long)]
+    max_findings: Option<String>,
     /// Exit 0 (with a warning) when there is nothing to scan.
     #[arg(long)]
     allow_empty: bool,
@@ -221,6 +245,20 @@ pub async fn verify(
 ) -> laravel::Result<u8> {
     let (statuses, kinds) = match parse_fail_on(&fail_on) {
         Ok(fail_on) => fail_on,
+        Err(message) => {
+            console.error(message);
+            return Ok(2);
+        }
+    };
+    let numbers = int_option("chunk", chunk.as_deref(), 1, 100_000).and_then(|chunk| {
+        Ok((
+            chunk.unwrap_or(500),
+            int_option("limit", limit.as_deref(), 1, i64::MAX.unsigned_abs())?,
+            int_option("max-findings", max_findings.as_deref(), 0, 1_000_000)?.unwrap_or(1000),
+        ))
+    });
+    let (chunk, limit, max_findings) = match numbers {
+        Ok(numbers) => numbers,
         Err(message) => {
             console.error(message);
             return Ok(2);
@@ -245,7 +283,7 @@ pub async fn verify(
     for model in &models {
         let mut options = ScanOptions::new(model.as_str());
         options.seal.clone_from(&seal);
-        options.chunk = chunk.max(1);
+        options.chunk = chunk;
         options.limit = limit;
         options.max_findings = max_findings;
         options.check_schema = check_schema;
@@ -705,9 +743,9 @@ pub async fn reseal(
     /// Only rows of an older canonical format.
     #[arg(long)]
     upgrade_format: bool,
-    /// Rows per chunk.
-    #[arg(long, default_value_t = 500)]
-    chunk: usize,
+    /// Rows per chunk, 1–100000 (default 500).
+    #[arg(long)]
+    chunk: Option<String>,
     /// Count, write nothing.
     #[arg(long)]
     dry_run: bool,
@@ -716,6 +754,13 @@ pub async fn reseal(
     acknowledge: Option<String>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
+    let chunk = match int_option("chunk", chunk.as_deref(), 1, 100_000) {
+        Ok(chunk) => chunk.unwrap_or(500),
+        Err(message) => {
+            console.error(message);
+            return Ok(2);
+        }
+    };
     let mut options = ResealOptions::new(model);
     options.upgrade_format = upgrade_format;
     let rows = Arc::new(AtomicU64::new(0));
@@ -723,7 +768,7 @@ pub async fn reseal(
     options.seal = text(seal);
     options.from_key_id = text(from_key);
     options.only_outdated = only_outdated;
-    options.chunk = chunk.max(1);
+    options.chunk = chunk;
     options.dry_run = dry_run;
     options.acknowledge_reason = text(acknowledge);
     let report = match tracked(console, true, &rows, sentinel().await?.reseal(options)).await {
@@ -758,18 +803,25 @@ pub async fn seal_missing(
     /// Why these rows are trusted (required, recorded in the ledger).
     #[arg(long)]
     reason: Option<String>,
-    /// Rows per chunk.
-    #[arg(long, default_value_t = 500)]
-    chunk: usize,
+    /// Rows per chunk, 1–100000 (default 500).
+    #[arg(long)]
+    chunk: Option<String>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
     let Some(reason) = text(reason) else {
         console.error("A --reason is required: it is recorded in the ledger with every baseline seal.");
         return Ok(1);
     };
+    let chunk = match int_option("chunk", chunk.as_deref(), 1, 100_000) {
+        Ok(chunk) => chunk.unwrap_or(500),
+        Err(message) => {
+            console.error(message);
+            return Ok(2);
+        }
+    };
     let mut options = BaselineOptions::new(model, reason);
     options.seal = text(seal);
-    options.chunk = chunk.max(1);
+    options.chunk = chunk;
     let report = match sentinel().await?.seal_missing(options).await {
         Ok(report) => report,
         Err(error) => return fail(console, error),
@@ -981,7 +1033,7 @@ async fn inspect_row(
     let ops = crate::manager::sealables::require(model)?;
     let config = SentinelConfig::current();
     let inspection = (ops.inspect)(&config)?;
-    let Ok(key) = id.parse::<i64>() else {
+    let Some(key) = package_toolkit_for_rust_laravel::reference::parse_int_key(id) else {
         console.error(format!("[{model}] has no row [{id}]."));
         return Ok(false);
     };

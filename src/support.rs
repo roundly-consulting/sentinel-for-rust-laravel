@@ -152,12 +152,14 @@ pub mod identifiers {
 pub fn int_key(key: &package_toolkit_for_rust_laravel::reference::RefKey) -> Result<i64, crate::error::SentinelError> {
     match key {
         package_toolkit_for_rust_laravel::reference::RefKey::Int(id) => Ok(*id),
-        package_toolkit_for_rust_laravel::reference::RefKey::String(id) => id.parse().map_err(|_| {
-            crate::error::SentinelError::config(
-                "key_type",
-                "is bigint: uuid and ulid keys are not supported by the Rust twin yet",
-            )
-        }),
+        package_toolkit_for_rust_laravel::reference::RefKey::String(id) => {
+            package_toolkit_for_rust_laravel::reference::parse_int_key(id).ok_or_else(|| {
+                crate::error::SentinelError::config(
+                    "key_type",
+                    "is bigint: uuid and ulid keys are not supported by the Rust twin yet",
+                )
+            })
+        }
     }
 }
 
@@ -206,12 +208,7 @@ pub(crate) async fn probe(query: laravel::db::Builder) -> bool {
 
 /// The connection of the key, idempotency and nonce tables.
 pub(crate) fn tables_connection() -> Option<String> {
-    key_connection(
-        laravel::config()
-            .section::<crate::config::SentinelConfig>()
-            .connection
-            .as_deref(),
-    )
+    key_connection(crate::config::SentinelConfig::current().connection.as_deref())
 }
 
 /// The connection of the key, idempotency and nonce tables: `configured`

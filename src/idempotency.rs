@@ -1032,6 +1032,7 @@ fn seconds(seconds: i64) -> std::time::Duration {
 
 /// The name of a cache store with atomic locks (PHP's `LockableCache::locks`).
 pub(crate) fn lockable_store(key: &str, name: Option<&str>) -> Result<String, SentinelError> {
+    package_toolkit_for_rust_laravel::app::ensure_running("Sentinel's cache stores")?;
     let config = laravel::config();
     let name = name
         .filter(|name| !name.trim().is_empty())

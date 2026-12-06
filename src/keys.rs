@@ -493,6 +493,7 @@ pub mod cipher {
     }
 
     fn keys(purpose: &str) -> Result<Vec<Zeroizing<Vec<u8>>>, SentinelError> {
+        package_toolkit_for_rust_laravel::app::ensure_running("Sentinel's APP_KEY envelopes")?;
         let config = laravel::config();
         let current = config
             .app

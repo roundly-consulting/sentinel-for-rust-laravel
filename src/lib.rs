@@ -54,6 +54,11 @@ pub use error::{CanonicalError, SentinelError};
 pub use fake::{Call, SentinelFake};
 pub use manager::SentinelManager;
 pub use manager::sealables::register;
+/// For a host's own anchor, driver or store implementations.
+pub use package_toolkit_for_rust_laravel::async_trait;
+/// The redacting string type of [`RingConfig::key`] and `previous`.
+pub use package_toolkit_for_rust_laravel::config::Secret;
+pub use package_toolkit_for_rust_laravel::reference::{ModelRef, RefKey};
 pub use provider::SentinelServiceProvider;
 pub use seals::{SealDefinition, Sealable, Seals};
 pub use traits::{HasSeals, create, delete, reference, retrieve, save, sentinel, trash};

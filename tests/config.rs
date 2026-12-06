@@ -22,6 +22,11 @@ async fn every_invalid_setting_names_its_key() -> laravel::Result<()> {
     base.validate()?;
     let cases: Vec<(&str, Change)> = vec![
         ("key_type", Box::new(|config| config.key_type = "uuid".to_owned())),
+        ("ledger.batch_size", Box::new(|config| config.ledger_batch_size = 0)),
+        (
+            "ledger.batch_size",
+            Box::new(|config| config.ledger_batch_size = 100_001),
+        ),
         (
             "sealing.on_tampered_write",
             Box::new(|config| config.on_tampered_write = "explode".to_owned()),
