@@ -102,6 +102,40 @@ jobs:
         working-directory: ${{ github.event.repository.name }}
         run: cargo test --doc --workspace --features "$FEATURES"
 
+  # Sealed models and actors keyed by UUID or ULID (the `uuid-*` / `ulid-*` builds), on SQLite and PostgreSQL.
+  test-keys:
+    name: Key types (${{ matrix.keys }}, ${{ matrix.driver }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        keys: [uuid, ulid]
+        driver: [sqlite, postgres]
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_DB: testing, POSTGRES_USER: testing, POSTGRES_PASSWORD: secret }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+        with: { path: "${{ github.event.repository.name }}", persist-credentials: false }
+      - env: { PRIVATE_REPOS_TOKEN: "${{ secrets.PRIVATE_REPOS_TOKEN }}", SECRETS: "${{ toJSON(secrets) }}" }
+        run: |
+          DEPLOY_KEYS="$(jq -c 'with_entries(select(.key | startswith("DEPLOY_KEY_")))' <<<"$SECRETS")"
+          unset SECRETS
+          export DEPLOY_KEYS
+          bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: "${{ github.event.repository.name }}" }
+      - working-directory: ${{ github.event.repository.name }}
+        env:
+          DB_CONNECTION: ${{ matrix.driver == 'postgres' && 'pgsql' || 'sqlite' }}
+          DATABASE_URL: ${{ matrix.driver == 'postgres' && 'postgres://testing:secret@127.0.0.1:5432/testing' || 'sqlite::memory:' }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo test --workspace --features "${{ matrix.driver }},${{ matrix.keys }}-keys,${{ matrix.keys }}-actor-keys"
+
   # Real-engine leg: the same tests on PostgreSQL.
   test-pgsql:
     name: PostgreSQL
