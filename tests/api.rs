@@ -1,5 +1,13 @@
 //! The key, MAC, nonce, idempotency and prune API.
 
+// Integer keys; `tests/string_keys.rs` covers the `uuid-*` / `ulid-*` key builds.
+#![cfg(not(any(
+    feature = "uuid-keys",
+    feature = "ulid-keys",
+    feature = "uuid-actor-keys",
+    feature = "ulid-actor-keys"
+)))]
+
 mod common;
 
 use laravel::db;

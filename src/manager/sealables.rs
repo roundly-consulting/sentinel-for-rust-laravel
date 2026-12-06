@@ -53,17 +53,17 @@ pub(crate) type Policy = Option<Inject<dyn AcknowledgementPolicy>>;
 /// The typed operations of one registered model type.
 #[derive(Clone, Copy)]
 pub(crate) struct Ops {
-    pub seal: fn(KeyStores, i64, SealRequest) -> Fut<SealResult>,
-    pub verify: fn(KeyStores, i64, Option<String>, VerificationContext) -> Fut<VerificationResult>,
-    pub verify_all: fn(KeyStores, i64, VerificationContext) -> Fut<Vec<VerificationResult>>,
-    pub retrieved: fn(KeyStores, i64) -> Fut<Vec<VerificationResult>>,
+    pub seal: fn(KeyStores, crate::HostKey, SealRequest) -> Fut<SealResult>,
+    pub verify: fn(KeyStores, crate::HostKey, Option<String>, VerificationContext) -> Fut<VerificationResult>,
+    pub verify_all: fn(KeyStores, crate::HostKey, VerificationContext) -> Fut<Vec<VerificationResult>>,
+    pub retrieved: fn(KeyStores, crate::HostKey) -> Fut<Vec<VerificationResult>>,
     pub inspect: fn(&SentinelConfig) -> Result<Inspection, SentinelError>,
-    pub values: fn(KeyStores, i64, Option<String>) -> Fut<Option<Values>>,
-    pub acknowledge: fn(KeyStores, Policy, i64, AcknowledgeInput) -> Fut<AcknowledgementResult>,
-    pub unseal: fn(KeyStores, Policy, i64, AcknowledgeInput) -> Fut<bool>,
-    pub persist: fn(KeyStores, Option<i64>, PersistOperation, SealedWrite) -> Fut<Option<i64>>,
-    pub history: fn(KeyStores, i64, Option<String>, usize) -> Fut<Vec<LedgerRecord>>,
-    pub current: fn(KeyStores, i64, Option<String>) -> Fut<Option<SealRecord>>,
+    pub values: fn(KeyStores, crate::HostKey, Option<String>) -> Fut<Option<Values>>,
+    pub acknowledge: fn(KeyStores, Policy, crate::HostKey, AcknowledgeInput) -> Fut<AcknowledgementResult>,
+    pub unseal: fn(KeyStores, Policy, crate::HostKey, AcknowledgeInput) -> Fut<bool>,
+    pub persist: fn(KeyStores, Option<crate::HostKey>, PersistOperation, SealedWrite) -> Fut<Option<crate::HostKey>>,
+    pub history: fn(KeyStores, crate::HostKey, Option<String>, usize) -> Fut<Vec<LedgerRecord>>,
+    pub current: fn(KeyStores, crate::HostKey, Option<String>) -> Fut<Option<SealRecord>>,
     pub scan: fn(KeyStores, ScanOptions) -> Fut<ScanReport>,
     pub reseal: fn(KeyStores, Policy, ResealOptions) -> Fut<ResealReport>,
     pub seal_missing: fn(KeyStores, BaselineOptions) -> Fut<ResealReport>,
@@ -71,7 +71,7 @@ pub(crate) struct Ops {
     pub update_and_reseal: fn(KeyStores, UpdateAndResealInput) -> Fut<ResealReport>,
     /// Per seal, the sealed columns the table lacks (a probe query per column).
     pub schema: fn(SentinelConfig) -> Fut<Schema>,
-    pub exists: fn(i64) -> Fut<bool>,
+    pub exists: fn(crate::HostKey) -> Fut<bool>,
     pub rings: fn(&SentinelConfig, &str) -> Option<Vec<String>>,
 }
 

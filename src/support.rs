@@ -144,22 +144,46 @@ pub mod identifiers {
     }
 }
 
-/// The integer key of a reference (Sentinel's morph id columns are `bigint`).
+/// The key of a sealed-model reference as this build stores it ([`HostKey`](crate::HostKey)), in
+/// its canonical spelling only.
 ///
 /// # Errors
 ///
-/// A string key.
-pub fn int_key(key: &package_toolkit_for_rust_laravel::reference::RefKey) -> Result<i64, crate::error::SentinelError> {
-    match key {
-        package_toolkit_for_rust_laravel::reference::RefKey::Int(id) => Ok(*id),
-        package_toolkit_for_rust_laravel::reference::RefKey::String(id) => {
-            package_toolkit_for_rust_laravel::reference::parse_int_key(id).ok_or_else(|| {
-                crate::error::SentinelError::config(
-                    "key_type",
-                    "is bigint: uuid and ulid keys are not supported by the Rust twin yet",
-                )
-            })
-        }
+/// [`SentinelError::UnsupportedKey`](crate::SentinelError::UnsupportedKey) for any other key.
+pub fn host_key(
+    model: &package_toolkit_for_rust_laravel::reference::ModelRef,
+) -> Result<crate::HostKey, crate::error::SentinelError> {
+    crate::key_types::host_key(&model.id)
+        .ok_or_else(|| unsupported_key(model, "sealed models", crate::key_types::host_key_type()))
+}
+
+/// The key of an actor, key-owner or nonce-subject reference as this build stores it
+/// ([`ActorKey`](crate::ActorKey)), in its canonical spelling only.
+///
+/// # Errors
+///
+/// [`SentinelError::UnsupportedKey`](crate::SentinelError::UnsupportedKey) for any other key.
+pub fn actor_key(
+    model: &package_toolkit_for_rust_laravel::reference::ModelRef,
+) -> Result<crate::ActorKey, crate::error::SentinelError> {
+    crate::key_types::actor_key(&model.id)
+        .ok_or_else(|| unsupported_key(model, "actors", crate::key_types::actor_key_type()))
+}
+
+fn unsupported_key(
+    model: &package_toolkit_for_rust_laravel::reference::ModelRef,
+    role: &'static str,
+    key_type: &str,
+) -> crate::error::SentinelError {
+    crate::error::SentinelError::UnsupportedKey {
+        role,
+        expected: match key_type {
+            "uuid" => "UUID",
+            "ulid" => "ULID",
+            _ => "integer",
+        },
+        kind: model.kind.clone(),
+        id: model.id.to_string(),
     }
 }
 

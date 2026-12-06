@@ -2,6 +2,14 @@
 //! `bulk-reseals.json` golden), the scan's filter, progress and schema check, `--upgrade-format`
 //! and `sentinel:verify --fail-on`.
 
+// Integer keys; `tests/string_keys.rs` covers the `uuid-*` / `ulid-*` key builds.
+#![cfg(not(any(
+    feature = "uuid-keys",
+    feature = "ulid-keys",
+    feature = "uuid-actor-keys",
+    feature = "ulid-actor-keys"
+)))]
+
 mod common;
 
 use std::sync::Arc;

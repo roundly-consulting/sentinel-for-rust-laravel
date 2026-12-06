@@ -1,6 +1,14 @@
 //! The database key store: the PHP twin's legacy envelope re-sealed, refused or failed, imports
 //! of PEM keys, and the config ring's previous keys.
 
+// Integer keys; `tests/string_keys.rs` covers the `uuid-*` / `ulid-*` key builds.
+#![cfg(not(any(
+    feature = "uuid-keys",
+    feature = "ulid-keys",
+    feature = "uuid-actor-keys",
+    feature = "ulid-actor-keys"
+)))]
+
 mod common;
 
 use laravel::db::{self, values};

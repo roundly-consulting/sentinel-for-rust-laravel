@@ -126,6 +126,15 @@ pub fn configure() -> ApplicationBuilder {
                 std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite::memory:".to_owned()),
             ),
             ("APP_KEY", APP_KEY.to_owned()),
+            // The key types this build stores (the `uuid-*` / `ulid-*` features).
+            (
+                "SENTINEL_KEY_TYPE",
+                sentinel_for_rust_laravel::host_key_type().to_owned(),
+            ),
+            (
+                "SENTINEL_ACTOR_KEY_TYPE",
+                sentinel_for_rust_laravel::actor_key_type().to_owned(),
+            ),
         ])
         .with_migrations(fixture_migrations())
         .refresh_database()

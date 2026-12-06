@@ -18,7 +18,7 @@ pub struct Nonce {
     /// The subject's morph type.
     pub subject_type: Option<String>,
     /// The subject's key.
-    pub subject_id: Option<i64>,
+    pub subject_id: Option<crate::ActorKey>,
     /// When it expires.
     pub expires_at: Timestamp,
     /// When it was consumed.

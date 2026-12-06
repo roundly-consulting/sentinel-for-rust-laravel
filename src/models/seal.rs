@@ -12,7 +12,7 @@ pub struct Seal {
     /// The sealable's morph type.
     pub sealable_type: String,
     /// The sealable's key.
-    pub sealable_id: i64,
+    pub sealable_id: crate::HostKey,
     /// The seal name.
     pub seal: String,
     /// The canonical format (1).
@@ -40,7 +40,7 @@ pub struct Seal {
     /// Who sealed it (morph type).
     pub sealed_by_type: Option<String>,
     /// Who sealed it (key).
-    pub sealed_by_id: Option<i64>,
+    pub sealed_by_id: Option<crate::ActorKey>,
     /// The reason given.
     pub reason: Option<String>,
     /// When it was sealed.
@@ -61,7 +61,7 @@ impl SealFactory {
     fn definition(fake: &mut Faker) -> impl IntoCreate<Seal> {
         create!(Seal {
             sealable_type: "post",
-            sealable_id: fake.number(1_i64..=1_000_000),
+            sealable_id: crate::key_types::fake_host_key(fake),
             seal: "default",
             format: 1_i64,
             ring: "default",

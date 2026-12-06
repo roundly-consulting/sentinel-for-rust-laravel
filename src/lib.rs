@@ -34,6 +34,7 @@ pub mod events;
 mod fake;
 pub mod http;
 pub mod idempotency;
+mod key_types;
 pub mod keys;
 mod lang;
 pub mod macs;
@@ -52,6 +53,7 @@ pub use contract::SentinelApi;
 pub use drivers::Drivers;
 pub use error::{CanonicalError, SentinelError};
 pub use fake::{Call, SentinelFake};
+pub use key_types::{ActorKey, HostKey, actor_key_type, host_key_type};
 pub use manager::SentinelManager;
 pub use manager::sealables::register;
 /// For a host's own anchor, driver or store implementations.

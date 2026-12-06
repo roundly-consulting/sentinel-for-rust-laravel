@@ -1033,7 +1033,7 @@ async fn inspect_row(
     let ops = crate::manager::sealables::require(model)?;
     let config = SentinelConfig::current();
     let inspection = (ops.inspect)(&config)?;
-    let Some(key) = package_toolkit_for_rust_laravel::reference::parse_int_key(id) else {
+    let Some(key) = crate::key_types::host_key_text(id) else {
         console.error(format!("[{model}] has no row [{id}]."));
         return Ok(false);
     };

@@ -46,7 +46,7 @@ use crate::nonces::IssuedNonce;
 use crate::seals::ledger::{self, CheckpointRecord, CheckpointResult, LedgerRecord, LedgerReport, LedgerVerifyOptions};
 use crate::seals::{AcknowledgementPolicy, AcknowledgementResult, SealRecord, SealResult, VerificationResult};
 use crate::stores::{KeyInfo, KeyReseal, KeyStores};
-use crate::support::int_key;
+use crate::support::host_key;
 
 /// The package's API.
 #[derive(Debug, Clone, Copy, Default)]
@@ -67,8 +67,8 @@ impl SentinelManager {
             .ok()
     }
 
-    fn target(model: &ModelRef) -> Result<(sealables::Ops, i64), SentinelError> {
-        Ok((sealables::require(&model.kind)?, int_key(&model.id)?))
+    fn target(model: &ModelRef) -> Result<(sealables::Ops, crate::HostKey), SentinelError> {
+        Ok((sealables::require(&model.kind)?, host_key(model)?))
     }
 }
 
@@ -183,10 +183,10 @@ impl SentinelApi for SentinelManager {
     async fn persist(
         &self,
         kind: &str,
-        id: Option<i64>,
+        id: Option<crate::HostKey>,
         operation: PersistOperation,
         write: SealedWrite,
-    ) -> Result<Option<i64>, SentinelError> {
+    ) -> Result<Option<crate::HostKey>, SentinelError> {
         let ops = sealables::require(kind)?;
         (ops.persist)(Self::stores(), id, operation, write).await
     }

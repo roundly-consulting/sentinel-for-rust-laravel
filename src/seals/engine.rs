@@ -7,7 +7,7 @@ use crypto_for_rust_laravel::hash::{Digest, HashAlgorithm, constant_time_equals}
 use laravel::db::{self, Value, values};
 use laravel::model::Model;
 use laravel::time::Timestamp;
-use package_toolkit_for_rust_laravel::reference::ModelRef;
+use package_toolkit_for_rust_laravel::reference::{ModelRef, RefKey};
 
 use super::ledger;
 use super::ledger::RawEntry;
@@ -20,10 +20,11 @@ use crate::enums::{
 use crate::error::CanonicalError;
 use crate::error::SentinelError;
 use crate::events::{ModelSealed, SealRemoved, TamperDetected, fire};
+use crate::key_types::HostKey;
 use crate::keys::{SealingKey, signers};
 use crate::models::Seal;
 use crate::stores::KeyStores;
-use crate::support::{clock, int_key};
+use crate::support::{actor_key, clock};
 
 /// A column value as the canonical normalizer reads it.
 pub(crate) fn raw(value: Value<'_>) -> Raw {
@@ -65,15 +66,14 @@ pub(crate) fn column<M: Model>(model: &M, column: &str) -> Option<Raw> {
         .map(|field| raw((field.value)(model)))
 }
 
-/// The model's key (bigint keys only).
-pub(crate) fn key_of<M: Model>(model: &M) -> Result<i64, SentinelError> {
-    match column(model, M::META.key.name()) {
-        Some(Raw::Int(id)) => Ok(id),
-        Some(Raw::Str(id)) => {
-            package_toolkit_for_rust_laravel::reference::parse_int_key(&id).ok_or_else(|| not_persisted::<M>("sealed"))
-        }
-        _ => Err(not_persisted::<M>("sealed")),
-    }
+/// The model's key as this build stores it ([`HostKey`]).
+pub(crate) fn key_of<M: Model>(model: &M) -> Result<HostKey, SentinelError> {
+    let key = match column(model, M::META.key.name()) {
+        Some(Raw::Int(id)) => RefKey::Int(id),
+        Some(Raw::Str(id)) => RefKey::String(id),
+        _ => return Err(not_persisted::<M>("sealed")),
+    };
+    crate::support::host_key(&ModelRef::new(M::META.morph, key))
 }
 
 pub(crate) fn not_persisted<M: Model>(action: &'static str) -> SentinelError {
@@ -84,7 +84,7 @@ pub(crate) fn not_persisted<M: Model>(action: &'static str) -> SentinelError {
 }
 
 /// The model's row as stored now (optionally locked).
-pub(crate) async fn reload<M: Sealable>(id: i64, lock: bool) -> Result<Option<M>, SentinelError> {
+pub(crate) async fn reload<M: Sealable>(id: HostKey, lock: bool) -> Result<Option<M>, SentinelError> {
     let mut query = db::table(M::META.table).filter(db::col(M::META.key.name()).eq(id));
     if let Some(connection) = M::META.connection {
         query = query.connection(connection);
@@ -102,7 +102,7 @@ fn context(config: &SentinelConfig) -> String {
 pub(crate) fn build<M: Sealable>(
     config: &SentinelConfig,
     model: &M,
-    id: i64,
+    id: HostKey,
     seal: &Compiled<M>,
     fields: &[Field<M>],
     key: (&str, &str, Algorithm),
@@ -136,14 +136,14 @@ pub(crate) fn build<M: Sealable>(
     })
 }
 
-fn seals_query(kind: &str, id: i64, seal: &str) -> db::Builder<Seal> {
+fn seals_query(kind: &str, id: HostKey, seal: &str) -> db::Builder<Seal> {
     Seal::query()
         .filter(Seal::sealable_type.eq(kind))
         .filter(Seal::sealable_id.eq(id))
         .filter(Seal::seal.eq(seal))
 }
 
-pub(crate) async fn seal_row(kind: &str, id: i64, seal: &str, lock: bool) -> Result<Option<Seal>, SentinelError> {
+pub(crate) async fn seal_row(kind: &str, id: HostKey, seal: &str, lock: bool) -> Result<Option<Seal>, SentinelError> {
     let query = seals_query(kind, id, seal);
     let query = if lock { query.lock_for_update() } else { query };
     Ok(query.first().await?)
@@ -153,7 +153,7 @@ pub(crate) async fn seal_row(kind: &str, id: i64, seal: &str, lock: bool) -> Res
 pub(crate) async fn head(
     config: &SentinelConfig,
     kind: &str,
-    id: i64,
+    id: HostKey,
     seal: &str,
 ) -> Result<Option<RawEntry>, SentinelError> {
     if !config.ledger.0 {
@@ -171,9 +171,9 @@ fn previous_digest(row: Option<&Seal>, head: Option<&RawEntry>) -> Option<String
     Some(base64url::encode(Digest::new(HashAlgorithm::Sha256).raw(&bytes)))
 }
 
-fn actor_columns(actor: Option<&ModelRef>) -> Result<(Option<String>, Option<i64>), SentinelError> {
+fn actor_columns(actor: Option<&ModelRef>) -> Result<(Option<String>, Option<crate::ActorKey>), SentinelError> {
     match actor {
-        Some(actor) => Ok((Some(actor.kind.clone()), Some(int_key(&actor.id)?))),
+        Some(actor) => Ok((Some(actor.kind.clone()), Some(actor_key(actor)?))),
         None => Ok((None, None)),
     }
 }
@@ -203,7 +203,7 @@ impl SealWrite<'_> {
 #[allow(clippy::too_many_lines)] // one step-by-step port of PHP's `Sealer::seal`
 pub(crate) async fn seal<M: Sealable>(
     stores: &KeyStores,
-    id: i64,
+    id: HostKey,
     seal: &Compiled<M>,
     write: SealWrite<'_>,
 ) -> Result<SealResult, SentinelError> {
@@ -379,7 +379,7 @@ pub(crate) async fn seal<M: Sealable>(
 pub(crate) async fn ends_history<M: Sealable>(
     stores: &KeyStores,
     seal: &Compiled<M>,
-    id: i64,
+    id: HostKey,
     head: &RawEntry,
 ) -> Result<bool, SentinelError> {
     if !head.event().is_some_and(SealEvent::is_tombstone) {
@@ -391,7 +391,7 @@ pub(crate) async fn ends_history<M: Sealable>(
 /// Removes a seal, recording a tombstone (`deleted` / `unsealed`) in the ledger.
 pub(crate) async fn tombstone<M: Sealable>(
     stores: &KeyStores,
-    id: i64,
+    id: HostKey,
     seal: &Compiled<M>,
     write: SealWrite<'_>,
 ) -> Result<bool, SentinelError> {
@@ -449,7 +449,7 @@ pub(crate) async fn tombstone<M: Sealable>(
 
 struct Outcome {
     kind: &'static str,
-    id: i64,
+    id: HostKey,
     seal: String,
     context: VerificationContext,
     outdated_is_intact: bool,
@@ -538,7 +538,7 @@ pub(crate) async fn report(result: &VerificationResult) {
     .await;
     tracing::warn!(
         sealable_type = %result.sealable_type,
-        sealable_id = result.sealable_id,
+        sealable_id = %result.sealable_id,
         seal = %result.seal,
         status = %result.status,
         reason = ?result.reason,
@@ -551,7 +551,7 @@ pub(crate) async fn report(result: &VerificationResult) {
 /// Verifies the stored row of `id` against its seal (PHP's `Verifier::verify`).
 pub(crate) async fn verify<M: Sealable>(
     stores: &KeyStores,
-    id: i64,
+    id: HostKey,
     seal: &Compiled<M>,
     context: VerificationContext,
     lock: bool,
@@ -570,7 +570,7 @@ pub(crate) async fn verify<M: Sealable>(
 /// `Verifier::verify` with `report: false`).
 pub(crate) async fn verify_with<M: Sealable>(
     stores: &KeyStores,
-    id: i64,
+    id: HostKey,
     seal: &Compiled<M>,
     context: VerificationContext,
     check_ledger: bool,
@@ -599,7 +599,7 @@ pub(crate) fn values<M: Sealable>(model: &M, seal: &Compiled<M>) -> Result<Vec<(
 
 async fn evaluate<M: Sealable>(
     stores: &KeyStores,
-    id: i64,
+    id: HostKey,
     seal: &Compiled<M>,
     context: VerificationContext,
     check_ledger: bool,
@@ -750,7 +750,7 @@ fn only_computed_drifted(row: &Seal, key: &SealingKey, message: &SealMessage) ->
 
 async fn unsealed<M: Sealable>(
     stores: &KeyStores,
-    id: i64,
+    id: HostKey,
     seal: &Compiled<M>,
     outcome: &Outcome,
 ) -> Result<VerificationResult, SentinelError> {
@@ -816,7 +816,7 @@ async fn key<M>(
 
 async fn ledger_finding<M: Sealable>(
     stores: &KeyStores,
-    id: i64,
+    id: HostKey,
     seal: &Compiled<M>,
     row: &Seal,
     outcome: &Outcome,
@@ -860,7 +860,7 @@ async fn ledger_finding<M: Sealable>(
 /// An `unverifiable` verdict made without reading the seal (a scan that hit an error).
 pub(crate) fn unverifiable<M: Sealable>(
     stores: &KeyStores,
-    id: i64,
+    id: HostKey,
     seal: &Compiled<M>,
     reason: &str,
 ) -> VerificationResult {
@@ -896,7 +896,7 @@ pub(crate) enum Operation {
     SoftDelete,
 }
 
-fn tampered<M: Model>(id: i64, result: &VerificationResult) -> SentinelError {
+fn tampered<M: Model>(id: HostKey, result: &VerificationResult) -> SentinelError {
     SentinelError::TamperedModel {
         kind: M::META.morph.to_owned(),
         id,
@@ -914,13 +914,13 @@ fn changed_columns<M: Model>(before: &M, after: &M, columns: &[&str]) -> bool {
 /// inside a transaction.
 pub(crate) async fn persist<M, F>(
     stores: &KeyStores,
-    id: Option<i64>,
+    id: Option<HostKey>,
     operation: Operation,
     write: F,
-) -> Result<Option<i64>, SentinelError>
+) -> Result<Option<HostKey>, SentinelError>
 where
     M: Sealable,
-    F: AsyncFnOnce() -> Result<Option<i64>, SentinelError>,
+    F: AsyncFnOnce() -> Result<Option<HostKey>, SentinelError>,
 {
     let config = stores.config();
     let seals = super::compile::<M>(config)?;
@@ -1032,7 +1032,7 @@ where
 }
 
 /// Seals a new row, unless a seal or an unfinished history says the id was used before.
-async fn created<M: Sealable>(stores: &KeyStores, id: i64, seal: &Compiled<M>) -> Result<(), SentinelError> {
+async fn created<M: Sealable>(stores: &KeyStores, id: HostKey, seal: &Compiled<M>) -> Result<(), SentinelError> {
     let kind = M::META.morph;
     let head = head(stores.config(), kind, id, &seal.name).await?;
     let recreated = seal_row(kind, id, &seal.name, false).await?.is_some()

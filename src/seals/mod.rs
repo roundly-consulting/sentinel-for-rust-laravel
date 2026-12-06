@@ -487,7 +487,7 @@ pub struct SealResult {
     /// The morph type.
     pub sealable_type: String,
     /// The key.
-    pub sealable_id: i64,
+    pub sealable_id: crate::HostKey,
     /// The seal.
     pub seal: String,
     /// Its version.
@@ -516,7 +516,7 @@ pub struct VerificationResult {
     /// The morph type.
     pub sealable_type: String,
     /// The key.
-    pub sealable_id: i64,
+    pub sealable_id: crate::HostKey,
     /// The seal.
     pub seal: String,
     /// The seal's version.
@@ -591,7 +591,7 @@ pub struct SealRecord {
     /// Who sealed it (morph type).
     pub sealed_by_type: Option<String>,
     /// Who sealed it (key).
-    pub sealed_by_id: Option<i64>,
+    pub sealed_by_id: Option<crate::ActorKey>,
     /// Why.
     pub reason: Option<String>,
 }
@@ -603,7 +603,7 @@ pub struct AcknowledgeRequest {
     /// The morph type.
     pub sealable_type: String,
     /// The key.
-    pub sealable_id: i64,
+    pub sealable_id: crate::HostKey,
     /// The seal.
     pub seal: String,
     /// Why.

@@ -1,6 +1,14 @@
 //! Request-time integrity: `verify_seals` (PHP's `sentinel.verified`), the `Intact` rule (PHP's
 //! `IntactSeal`) and single-use signed URLs. Pinned by the PHP `verified.json` golden.
 
+// Integer keys; `tests/string_keys.rs` covers the `uuid-*` / `ulid-*` key builds.
+#![cfg(not(any(
+    feature = "uuid-keys",
+    feature = "ulid-keys",
+    feature = "uuid-actor-keys",
+    feature = "ulid-actor-keys"
+)))]
+
 mod common;
 
 use common::Invoice;

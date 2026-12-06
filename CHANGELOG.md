@@ -8,6 +8,11 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 
 ### Added
 
+- UUID and ULID keys, as in PHP: `uuid-keys` / `ulid-keys` for sealed models
+  (`SENTINEL_KEY_TYPE`) and `uuid-actor-keys` / `ulid-actor-keys` for actors, key owners and nonce
+  subjects (`SENTINEL_ACTOR_KEY_TYPE`); `HostKey`, `ActorKey`, `host_key_type()`,
+  `actor_key_type()`, `support::host_key` / `actor_key` (replacing `support::int_key`) and
+  `SentinelError::UnsupportedKey`.
 - The Rust twin of `sentinel-for-laravel` 2.2: sealed models (`Sealable`, `HasSeals`, `create` /
   `save` / `delete`) with every PHP verdict, field tags, scopes and the tampered-write policy.
 - The append-only ledger with checkpoints and cache, filesystem and log anchors, and its verifier.

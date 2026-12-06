@@ -112,7 +112,7 @@ pub struct ModelSealed {
     /// The morph type.
     pub sealable_type: String,
     /// The key.
-    pub sealable_id: i64,
+    pub sealable_id: crate::HostKey,
     /// The seal.
     pub seal: String,
     /// The new version.
@@ -124,7 +124,7 @@ pub struct ModelSealed {
     /// The actor's morph type.
     pub actor_type: Option<String>,
     /// The actor's key.
-    pub actor_id: Option<i64>,
+    pub actor_id: Option<crate::ActorKey>,
 }
 
 /// A seal was removed (the row deleted, or unsealed).
@@ -133,7 +133,7 @@ pub struct SealRemoved {
     /// The morph type.
     pub sealable_type: String,
     /// The key.
-    pub sealable_id: i64,
+    pub sealable_id: crate::HostKey,
     /// The seal.
     pub seal: String,
     /// `deleted` or `unsealed`.
@@ -149,7 +149,7 @@ pub struct TamperDetected {
     /// The morph type.
     pub sealable_type: String,
     /// The key.
-    pub sealable_id: i64,
+    pub sealable_id: crate::HostKey,
     /// The seal.
     pub seal: String,
     /// The verdict.
@@ -170,7 +170,7 @@ pub struct TamperAcknowledged {
     /// The morph type.
     pub sealable_type: String,
     /// The key.
-    pub sealable_id: i64,
+    pub sealable_id: crate::HostKey,
     /// The seal.
     pub seal: String,
     /// The new version.
@@ -184,7 +184,7 @@ pub struct TamperAcknowledged {
     /// The actor's morph type.
     pub actor_type: Option<String>,
     /// The actor's key.
-    pub actor_id: Option<i64>,
+    pub actor_id: Option<crate::ActorKey>,
 }
 
 /// A checkpoint was written.

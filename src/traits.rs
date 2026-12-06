@@ -206,7 +206,7 @@ where
 /// # Errors
 ///
 /// `TamperedModel` under the `throw` reaction, or a database failure.
-pub async fn retrieve<M: Sealable>(id: i64) -> Result<Option<M>, SentinelError> {
+pub async fn retrieve<M: Sealable>(id: crate::HostKey) -> Result<Option<M>, SentinelError> {
     register::<M>();
     let Some(model) = reload::<M>(id, false).await? else {
         return Ok(None);

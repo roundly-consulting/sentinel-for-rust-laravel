@@ -23,10 +23,12 @@ use crate::seals::{Sealable, VerificationResult};
 use crate::support::{identifiers, php_json};
 use crate::traits::sentinel;
 
-type Lookup = fn(String) -> Pin<Box<dyn Future<Output = Result<Option<i64>, SentinelError>> + Send>>;
+type Lookup = fn(String) -> Pin<Box<dyn Future<Output = Result<Option<crate::HostKey>, SentinelError>> + Send>>;
 
 /// The row key a route parameter names: the model's route key column (its key by default).
-fn lookup<M: Sealable>(value: String) -> Pin<Box<dyn Future<Output = Result<Option<i64>, SentinelError>> + Send>> {
+fn lookup<M: Sealable>(
+    value: String,
+) -> Pin<Box<dyn Future<Output = Result<Option<crate::HostKey>, SentinelError>> + Send>> {
     Box::pin(async move {
         let key = M::META.key.name();
         let mut query = db::table(M::META.table);
@@ -34,7 +36,7 @@ fn lookup<M: Sealable>(value: String) -> Pin<Box<dyn Future<Output = Result<Opti
             query = query.connection(connection);
         }
         let query = if M::META.route_key == key {
-            match package_toolkit_for_rust_laravel::reference::parse_int_key(&value) {
+            match crate::key_types::host_key_text(&value) {
                 Some(id) => query.filter(db::col(key).eq(id)),
                 None => return Ok(None),
             }
@@ -235,7 +237,7 @@ impl<M: Sealable> Intact<M> {
         self
     }
 
-    async fn find(&self, value: &InputValue) -> Result<Option<i64>, SentinelError> {
+    async fn find(&self, value: &InputValue) -> Result<Option<crate::HostKey>, SentinelError> {
         let text = match value {
             InputValue::String(text) => text.clone(),
             InputValue::Number(number) => number.as_str().to_owned(),
@@ -250,7 +252,7 @@ impl<M: Sealable> Intact<M> {
             query = query.connection(connection);
         }
         let query = if column == M::META.key.name() {
-            match package_toolkit_for_rust_laravel::reference::parse_int_key(&text) {
+            match crate::key_types::host_key_text(&text) {
                 Some(id) => query.filter(db::col(column).eq(id)),
                 None => return Ok(None),
             }

@@ -36,7 +36,7 @@ pub struct Key {
     /// The owner's morph type.
     pub owner_type: Option<String>,
     /// The owner's key.
-    pub owner_id: Option<i64>,
+    pub owner_id: Option<crate::ActorKey>,
     /// Created.
     pub created_at: Option<Timestamp>,
     /// Updated.

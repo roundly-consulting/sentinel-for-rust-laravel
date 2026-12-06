@@ -17,7 +17,7 @@ use crate::error::SentinelError;
 use crate::events::{AnchorPublishFailed, LedgerCheckpointed, LedgerIntegrityViolated, fire};
 use crate::keys::{SealingKey, signers};
 use crate::stores::KeyStores;
-use crate::support::{clock, int_key, on_connection};
+use crate::support::{actor_key, clock, on_connection};
 
 /// Retries of a checkpoint run that raced another one.
 const CHECKPOINT_ATTEMPTS: u32 = 25;
@@ -27,7 +27,7 @@ const CHECKPOINT_ATTEMPTS: u32 = 25;
 pub(crate) struct RawEntry {
     pub id: i64,
     pub sealable_type: String,
-    pub sealable_id: i64,
+    pub sealable_id: crate::HostKey,
     pub seal: String,
     pub event: String,
     pub version: i64,
@@ -39,7 +39,7 @@ pub(crate) struct RawEntry {
     pub changed: Option<serde_json::Value>,
     pub previous_status: Option<String>,
     pub actor_type: Option<String>,
-    pub actor_id: Option<i64>,
+    pub actor_id: Option<crate::ActorKey>,
     pub reason: Option<String>,
     pub entry_mac: String,
     pub occurred_at: Timestamp,
@@ -70,7 +70,7 @@ impl RawEntry {
         &self,
         context: &str,
         algorithm: Option<Algorithm>,
-        owner: Option<(&str, i64)>,
+        owner: Option<(&str, crate::HostKey)>,
     ) -> Option<LedgerMessage> {
         let algorithm = algorithm.or_else(|| Algorithm::from_value(&self.algorithm))?;
         let event = self.event()?;
@@ -165,7 +165,7 @@ pub struct LedgerRecord {
     /// Who (morph type).
     pub actor_type: Option<String>,
     /// Who (key).
-    pub actor_id: Option<i64>,
+    pub actor_id: Option<crate::ActorKey>,
     /// Why.
     pub reason: Option<String>,
     /// When.
@@ -206,7 +206,7 @@ impl From<RawEntry> for LedgerRecord {
 }
 
 /// The newest entry of one seal.
-pub(crate) async fn head(kind: &str, id: i64, seal: &str) -> Result<Option<RawEntry>, SentinelError> {
+pub(crate) async fn head(kind: &str, id: crate::HostKey, seal: &str) -> Result<Option<RawEntry>, SentinelError> {
     Ok(entries()
         .filter(db::col("sealable_type").eq(kind))
         .filter(db::col("sealable_id").eq(id))
@@ -217,7 +217,12 @@ pub(crate) async fn head(kind: &str, id: i64, seal: &str) -> Result<Option<RawEn
 }
 
 /// The entries of one seal at or above `version`, newest first.
-pub(crate) async fn top(kind: &str, id: i64, seal: &str, version: i64) -> Result<Option<RawEntry>, SentinelError> {
+pub(crate) async fn top(
+    kind: &str,
+    id: crate::HostKey,
+    seal: &str,
+    version: i64,
+) -> Result<Option<RawEntry>, SentinelError> {
     Ok(entries()
         .filter(db::col("sealable_type").eq(kind))
         .filter(db::col("sealable_id").eq(id))
@@ -229,7 +234,12 @@ pub(crate) async fn top(kind: &str, id: i64, seal: &str, version: i64) -> Result
 }
 
 /// The newest `limit` (1..=1000) entries of one seal.
-pub(crate) async fn history(kind: &str, id: i64, seal: &str, limit: usize) -> Result<Vec<LedgerRecord>, SentinelError> {
+pub(crate) async fn history(
+    kind: &str,
+    id: crate::HostKey,
+    seal: &str,
+    limit: usize,
+) -> Result<Vec<LedgerRecord>, SentinelError> {
     let rows: Vec<RawEntry> = entries()
         .filter(db::col("sealable_type").eq(kind))
         .filter(db::col("sealable_id").eq(id))
@@ -244,7 +254,7 @@ pub(crate) async fn history(kind: &str, id: i64, seal: &str, limit: usize) -> Re
 /// An entry to append.
 pub(crate) struct Append<'a> {
     pub kind: &'a str,
-    pub id: i64,
+    pub id: crate::HostKey,
     pub seal: &'a str,
     pub event: SealEvent,
     pub version: i64,
@@ -263,7 +273,7 @@ pub(crate) async fn append(config: &SentinelConfig, key: &SealingKey, entry: App
         changed.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         changed
     });
-    let actor_id = entry.actor.map(|actor| int_key(&actor.id)).transpose()?;
+    let actor_id = entry.actor.map(actor_key).transpose()?;
     let message = LedgerMessage {
         context: config.context.clone(),
         kind: entry.kind.to_owned(),
@@ -323,7 +333,7 @@ pub(crate) async fn append(config: &SentinelConfig, key: &SealingKey, entry: App
 pub(crate) async fn verify_entry(
     stores: &KeyStores,
     entry: &RawEntry,
-    owner: Option<(&str, i64)>,
+    owner: Option<(&str, crate::HostKey)>,
     rings: &[String],
     historic: bool,
 ) -> Result<bool, SentinelError> {
@@ -952,7 +962,7 @@ pub struct LedgerFinding {
     /// The morph type.
     pub sealable_type: Option<String>,
     /// The key.
-    pub sealable_id: Option<i64>,
+    pub sealable_id: Option<crate::HostKey>,
     /// The seal.
     pub seal: Option<String>,
     /// Details.

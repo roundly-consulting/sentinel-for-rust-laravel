@@ -3,6 +3,7 @@
 mod common;
 
 use common::DIR;
+#[allow(unused_imports)] // only the integer-key build uses it
 use laravel::testing::prelude::*;
 
 #[test]
@@ -20,6 +21,13 @@ fn every_language_has_the_same_lines() {
     testing_for_rust_laravel::lang::assert_locales_match(DIR, &["en", "sk"]);
 }
 
+// The golden is PHP's default (bigint) schema.
+#[cfg(not(any(
+    feature = "uuid-keys",
+    feature = "ulid-keys",
+    feature = "uuid-actor-keys",
+    feature = "ulid-actor-keys"
+)))]
 #[laravel::test(app = common::create)]
 async fn the_schema_matches_the_php_twin(_app: Application) -> laravel::Result<()> {
     // The golden is PHP's SQLite schema; the PostgreSQL leg proves the migrations run there.

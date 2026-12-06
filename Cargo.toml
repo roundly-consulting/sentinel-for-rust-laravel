@@ -20,6 +20,14 @@ include = ["src/**", "resources/**", "database/**", "build.rs", "Cargo.toml", "R
 sqlite = ["laravel-rust/database-sqlite", "package-toolkit-for-rust-laravel/sqlite"]
 postgres = ["laravel-rust/database-postgres", "package-toolkit-for-rust-laravel/postgres"]
 mysql = ["laravel-rust/database-mysql", "package-toolkit-for-rust-laravel/mysql"]
+## Sealed models keyed by UUID (`SENTINEL_KEY_TYPE=uuid`) instead of an integer.
+uuid-keys = []
+## Sealed models keyed by ULID (`SENTINEL_KEY_TYPE=ulid`) instead of an integer.
+ulid-keys = []
+## Actors, key owners and nonce subjects keyed by UUID (`SENTINEL_ACTOR_KEY_TYPE=uuid`).
+uuid-actor-keys = []
+## Actors, key owners and nonce subjects keyed by ULID (`SENTINEL_ACTOR_KEY_TYPE=ulid`).
+ulid-actor-keys = []
 
 [package.metadata.docs.rs]
 features = ["sqlite"]

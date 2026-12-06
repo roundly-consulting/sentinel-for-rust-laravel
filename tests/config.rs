@@ -21,7 +21,11 @@ async fn every_invalid_setting_names_its_key() -> laravel::Result<()> {
     let base = SentinelConfig::current();
     base.validate()?;
     let cases: Vec<(&str, Change)> = vec![
-        ("key_type", Box::new(|config| config.key_type = "uuid".to_owned())),
+        ("key_type", Box::new(|config| config.key_type = "uiid".to_owned())),
+        (
+            "actor_key_type",
+            Box::new(|config| config.actor_key_type = "uiid".to_owned()),
+        ),
         ("ledger.batch_size", Box::new(|config| config.ledger_batch_size = 0)),
         (
             "ledger.batch_size",

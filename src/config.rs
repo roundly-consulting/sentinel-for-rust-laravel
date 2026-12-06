@@ -323,11 +323,15 @@ pub struct SentinelConfig {
     #[env("SENTINEL_CONTEXT", default = "")]
     pub context: String,
 
-    /// The id type of sealed models (`SENTINEL_KEY_TYPE`): only `bigint` is supported.
+    /// The id type of sealed models (`SENTINEL_KEY_TYPE`): `bigint`, `uuid` or `ulid`, the type this
+    /// build stores ([`host_key_type`](crate::host_key_type)): `uuid` and `ulid` need the
+    /// `uuid-keys` / `ulid-keys` feature.
     #[env("SENTINEL_KEY_TYPE", default = "bigint")]
     pub key_type: String,
 
-    /// The id type of actors, key owners and nonce subjects (`SENTINEL_ACTOR_KEY_TYPE`).
+    /// The id type of actors, key owners and nonce subjects (`SENTINEL_ACTOR_KEY_TYPE`): `bigint`,
+    /// `uuid` or `ulid`, the type this build stores ([`actor_key_type`](crate::actor_key_type)):
+    /// `uuid` and `ulid` need the `uuid-actor-keys` / `ulid-actor-keys` feature.
     #[env("SENTINEL_ACTOR_KEY_TYPE", default = "bigint")]
     pub actor_key_type: String,
 
@@ -629,12 +633,13 @@ impl SentinelConfig {
     ///
     /// The first setting that isn't valid.
     pub fn validate(&self) -> Result<(), SentinelError> {
-        if self.key_type.trim() != "bigint" || self.actor_key_type.trim() != "bigint" {
-            return Err(SentinelError::config(
-                "key_type",
-                "must be \"bigint\": uuid and ulid keys are not supported by the Rust twin yet",
-            ));
-        }
+        key_type("key_type", &self.key_type, crate::host_key_type(), "keys")?;
+        key_type(
+            "actor_key_type",
+            &self.actor_key_type,
+            crate::actor_key_type(),
+            "actor-keys",
+        )?;
         if TamperedWritePolicy::from_value(self.on_tampered_write.trim()).is_none() {
             return Err(SentinelError::config(
                 "sealing.on_tampered_write",
@@ -911,6 +916,25 @@ fn validate_stores(config: &SentinelConfig) -> Result<(), SentinelError> {
         return Err(SentinelError::config(
             "idempotency.transactional",
             "needs idempotency.store = database \u{2014} a cache record is not rolled back with the transaction",
+        ));
+    }
+    Ok(())
+}
+
+/// `value` (blank = `bigint`, case-insensitive, as PHP's `KeyType::fromConfig`) must name a key
+/// type, and the one this build stores.
+fn key_type(key: &str, value: &str, built: &str, axis: &str) -> Result<(), SentinelError> {
+    let named = value.trim().to_ascii_lowercase();
+    let named = if named.is_empty() { "bigint" } else { named.as_str() };
+    if !matches!(named, "bigint" | "uuid" | "ulid") {
+        return Err(SentinelError::config(key, "must be bigint, uuid or ulid"));
+    }
+    if named != built {
+        return Err(SentinelError::config(
+            key,
+            format!(
+                "must be \"{built}\", the type this build stores (enable the `uuid-{axis}` or `ulid-{axis}` feature for another)"
+            ),
         ));
     }
     Ok(())

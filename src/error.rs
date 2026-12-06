@@ -216,7 +216,7 @@ pub enum SentinelError {
         /// The morph type.
         kind: String,
         /// The key.
-        id: i64,
+        id: crate::HostKey,
     },
     /// A concurrent seal write.
     #[error("The seal [{seal}] of [{kind}:{id}] was changed concurrently; retry the write.")]
@@ -225,7 +225,7 @@ pub enum SentinelError {
         /// The morph type.
         kind: String,
         /// The key.
-        id: i64,
+        id: crate::HostKey,
         /// The seal.
         seal: String,
     },
@@ -244,7 +244,7 @@ pub enum SentinelError {
         /// The morph type.
         kind: String,
         /// The key.
-        id: i64,
+        id: crate::HostKey,
         /// The verdict.
         status: VerificationStatus,
     },
@@ -284,6 +284,21 @@ pub enum SentinelError {
         rejection: IdempotencyRejection,
         /// Seconds to wait (in progress).
         retry_after: Option<u64>,
+    },
+    /// A host model reference whose key isn't one Sentinel's columns hold: an integer
+    /// (`bigint`), or a UUID / ULID with the `uuid-*` / `ulid-*` features, each in its canonical
+    /// spelling (`"05"` is refused, `"5"` names row 5).
+    #[error("Only {expected} keys are supported for {role}, [{kind}:{id}] given.")]
+    #[status(422)]
+    UnsupportedKey {
+        /// `sealed models` (`SENTINEL_KEY_TYPE`) or `actors` (`SENTINEL_ACTOR_KEY_TYPE`).
+        role: &'static str,
+        /// `integer`, `UUID` or `ULID`.
+        expected: &'static str,
+        /// The reference's morph name.
+        kind: String,
+        /// The key it carried.
+        id: String,
     },
     /// A nonce or one-time token was rejected.
     #[error("nonce_rejected")]

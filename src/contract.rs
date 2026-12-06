@@ -89,10 +89,10 @@ pub trait SentinelApi: Send + Sync {
     async fn persist(
         &self,
         kind: &str,
-        id: Option<i64>,
+        id: Option<crate::HostKey>,
         operation: PersistOperation,
         write: SealedWrite,
-    ) -> Result<Option<i64>, SentinelError>;
+    ) -> Result<Option<crate::HostKey>, SentinelError>;
 
     /// The newest `limit` (1..=1000) ledger entries of a model's seal.
     async fn ledger_history(

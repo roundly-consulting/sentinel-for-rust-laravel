@@ -297,10 +297,10 @@ impl SentinelApi for SentinelFake {
     async fn persist(
         &self,
         kind: &str,
-        id: Option<i64>,
+        id: Option<crate::HostKey>,
         operation: PersistOperation,
         write: SealedWrite,
-    ) -> Result<Option<i64>, SentinelError> {
+    ) -> Result<Option<crate::HostKey>, SentinelError> {
         self.record(Call::Persisted(kind.to_owned(), operation));
         self.inner.persist(kind, id, operation, write).await
     }

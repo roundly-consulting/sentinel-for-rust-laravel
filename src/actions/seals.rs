@@ -4,6 +4,7 @@
 use laravel::db;
 use package_toolkit_for_rust_laravel::reference::ModelRef;
 
+use crate::HostKey;
 use crate::data::seals::{
     AcknowledgeTampering as AcknowledgeInput, BaselineOptions, PersistOperation, ResealOptions, ResealReport,
     ResealWhere as ResealWhereInput, RowFilter, ScanOptions, ScanReport, SealRequest, StatusCount,
@@ -74,7 +75,7 @@ async fn authorize(
     }
 }
 
-async fn locked_row<M: Sealable>(id: i64) -> Result<M, SentinelError> {
+async fn locked_row<M: Sealable>(id: HostKey) -> Result<M, SentinelError> {
     engine::reload::<M>(id, true)
         .await?
         .ok_or_else(|| SentinelError::RowVanished {
@@ -96,7 +97,7 @@ impl SealModel {
     pub async fn execute<M: Sealable>(
         &self,
         stores: &KeyStores,
-        id: i64,
+        id: HostKey,
         request: &SealRequest,
     ) -> Result<SealResult, SentinelError> {
         let seal = definition::<M>(stores.config(), request.seal.as_deref())?;
@@ -143,7 +144,7 @@ impl VerifyModel {
     pub async fn execute<M: Sealable>(
         &self,
         stores: &KeyStores,
-        id: i64,
+        id: HostKey,
         seal: Option<&str>,
         context: VerificationContext,
     ) -> Result<VerificationResult, SentinelError> {
@@ -159,7 +160,7 @@ impl VerifyModel {
     pub async fn all<M: Sealable>(
         &self,
         stores: &KeyStores,
-        id: i64,
+        id: HostKey,
     ) -> Result<Vec<VerificationResult>, SentinelError> {
         self.all_in::<M>(stores, id, VerificationContext::Api).await
     }
@@ -172,7 +173,7 @@ impl VerifyModel {
     pub async fn all_in<M: Sealable>(
         &self,
         stores: &KeyStores,
-        id: i64,
+        id: HostKey,
         context: VerificationContext,
     ) -> Result<Vec<VerificationResult>, SentinelError> {
         let mut results = Vec::new();
@@ -190,7 +191,7 @@ impl VerifyModel {
     pub async fn in_context<M: Sealable>(
         &self,
         stores: &KeyStores,
-        id: i64,
+        id: HostKey,
         seal: Option<&str>,
         context: VerificationContext,
     ) -> Result<VerificationResult, SentinelError> {
@@ -212,7 +213,7 @@ impl VerifyRetrievedModel {
     pub async fn execute<M: Sealable>(
         &self,
         stores: &KeyStores,
-        id: i64,
+        id: HostKey,
     ) -> Result<Vec<VerificationResult>, SentinelError> {
         let config = stores.config();
         let check_ledger = config.retrieve_checks_ledger.0 && config.check_ledger.0 && config.ledger.0;
@@ -255,7 +256,7 @@ impl InspectModel {
     pub async fn values<M: Sealable>(
         &self,
         stores: &KeyStores,
-        id: i64,
+        id: HostKey,
         seal: Option<&str>,
     ) -> Result<Option<Vec<(String, String)>>, SentinelError> {
         let seal = definition::<M>(stores.config(), seal)?;
@@ -280,7 +281,7 @@ impl AcknowledgeTampering {
         &self,
         stores: &KeyStores,
         policy: Option<&dyn AcknowledgementPolicy>,
-        id: i64,
+        id: HostKey,
         input: &AcknowledgeInput,
     ) -> Result<AcknowledgementResult, SentinelError> {
         let seal = definition::<M>(stores.config(), input.seal.as_deref())?;
@@ -312,11 +313,7 @@ impl AcknowledgeTampering {
                 changed: before.changed_attributes.clone(),
             };
             let sealed = engine::seal(stores, id, seal, write).await?;
-            let actor_id = input
-                .actor
-                .as_ref()
-                .map(|actor| crate::support::int_key(&actor.id))
-                .transpose()?;
+            let actor_id = input.actor.as_ref().map(crate::support::actor_key).transpose()?;
             fire(TamperAcknowledged {
                 sealable_type: sealed.sealable_type.clone(),
                 sealable_id: sealed.sealable_id,
@@ -353,7 +350,7 @@ impl UnsealModel {
         &self,
         stores: &KeyStores,
         policy: Option<&dyn AcknowledgementPolicy>,
-        id: i64,
+        id: HostKey,
         input: &AcknowledgeInput,
     ) -> Result<bool, SentinelError> {
         let seal = definition::<M>(stores.config(), input.seal.as_deref())?;
@@ -385,7 +382,7 @@ impl UnsealModel {
 
 /// A write the sealed-persist wrapper runs: it returns the written row's key (`None` when it
 /// wrote nothing).
-pub type SealedWrite = Box<dyn FnOnce() -> futures_like::BoxFuture<Result<Option<i64>, SentinelError>> + Send>;
+pub type SealedWrite = Box<dyn FnOnce() -> futures_like::BoxFuture<Result<Option<HostKey>, SentinelError>> + Send>;
 
 /// Boxed futures without a `futures` dependency.
 pub mod futures_like {
@@ -410,10 +407,10 @@ impl PersistSealedModel {
     pub async fn execute<M: Sealable>(
         &self,
         stores: &KeyStores,
-        id: Option<i64>,
+        id: Option<HostKey>,
         operation: PersistOperation,
         write: SealedWrite,
-    ) -> Result<Option<i64>, SentinelError> {
+    ) -> Result<Option<HostKey>, SentinelError> {
         let operation = match operation {
             PersistOperation::Create => Operation::Create,
             PersistOperation::Update => Operation::Update,
@@ -445,7 +442,7 @@ impl ReadLedgerHistory {
     pub async fn execute<M: Sealable>(
         &self,
         stores: &KeyStores,
-        id: i64,
+        id: HostKey,
         seal: Option<&str>,
         limit: usize,
     ) -> Result<Vec<LedgerRecord>, SentinelError> {
@@ -461,7 +458,7 @@ impl ReadLedgerHistory {
     pub async fn current<M: Sealable>(
         &self,
         stores: &KeyStores,
-        id: i64,
+        id: HostKey,
         seal: Option<&str>,
     ) -> Result<Option<SealRecord>, SentinelError> {
         let seal = definition::<M>(stores.config(), seal)?;
@@ -490,14 +487,21 @@ fn seals_of<M: Sealable>(stores: &KeyStores, seal: Option<&str>) -> Result<Vec<C
 }
 
 /// The keys of the rows of `M` after `after`, a page at a time; only the rows `filter` selects.
-async fn page<M: Sealable>(after: i64, chunk: usize, filter: Option<&RowFilter>) -> Result<Vec<i64>, SentinelError> {
+async fn page<M: Sealable>(
+    after: Option<HostKey>,
+    chunk: usize,
+    filter: Option<&RowFilter>,
+) -> Result<Vec<HostKey>, SentinelError> {
     let query = db::table(M::META.table);
     let query = match filter {
         Some(filter) => filter.apply(query),
         None => query,
     };
+    let query = match after {
+        Some(after) => query.filter(db::col(M::META.key.name()).gt(after)),
+        None => query,
+    };
     Ok(query
-        .filter(db::col(M::META.key.name()).gt(after))
         .order_by(db::col(M::META.key.name()))
         .limit(u64::try_from(chunk.max(1)).unwrap_or(u64::MAX))
         .pluck(M::META.key.name())
@@ -539,7 +543,7 @@ impl ScanSeals {
         let mut counts: Vec<StatusCount> = Vec::new();
         let mut findings = Vec::new();
         let mut truncated = false;
-        let mut after = i64::MIN;
+        let mut after: Option<HostKey> = None;
         let progress = |rows: usize| {
             if let Some(progress) = &options.progress {
                 progress.report(u64::try_from(rows).unwrap_or(u64::MAX));
@@ -548,7 +552,7 @@ impl ScanSeals {
         'pages: loop {
             let ids = page::<M>(after, options.chunk, options.filter.as_ref()).await?;
             let Some(last) = ids.last() else { break };
-            after = *last;
+            after = Some(*last);
             for id in ids {
                 if options.limit.is_some_and(|limit| rows >= limit) {
                     progress(rows);
@@ -631,12 +635,12 @@ impl ResealModels {
             dry_run: options.dry_run,
             ..ResealReport::default()
         };
-        let mut after = i64::MIN;
+        let mut after: Option<HostKey> = None;
         let mut processed = 0_u64;
         loop {
             let ids = page::<M>(after, options.chunk, None).await?;
             let Some(last) = ids.last() else { break };
-            after = *last;
+            after = Some(*last);
             for id in ids {
                 processed += 1;
                 for (seal, current) in seals.iter().zip(&current) {
@@ -658,7 +662,7 @@ impl ResealModels {
         &self,
         stores: &KeyStores,
         policy: Option<&dyn AcknowledgementPolicy>,
-        id: i64,
+        id: HostKey,
         seal: &Compiled<M>,
         options: &ResealOptions,
         reason: Option<&str>,
@@ -711,7 +715,7 @@ fn rotatable(verdict: &VerificationResult) -> bool {
     )
 }
 
-async fn rotate<M: Sealable>(stores: &KeyStores, id: i64, seal: &Compiled<M>, actor: Option<&ModelRef>) -> Outcome {
+async fn rotate<M: Sealable>(stores: &KeyStores, id: HostKey, seal: &Compiled<M>, actor: Option<&ModelRef>) -> Outcome {
     let outcome = transaction(stores, async || {
         locked_row::<M>(id).await?;
         let verdict = engine::verify(stores, id, seal, VerificationContext::Command, true, true).await?;
@@ -774,11 +778,11 @@ impl ResealWhere {
         let seals = seals_of::<M>(stores, request.seal.as_deref())?;
         let reason = reason(stores, &request.reason)?;
         let mut report = ResealReport::default();
-        let mut after = i64::MIN;
+        let mut after: Option<HostKey> = None;
         loop {
             let ids = page::<M>(after, request.chunk, Some(&request.filter)).await?;
             let Some(last) = ids.last() else { break };
-            after = *last;
+            after = Some(*last);
             for id in ids {
                 for seal in &seals {
                     let mut input =
@@ -834,11 +838,11 @@ impl UpdateAndReseal {
         // Pass 1, read-only: every selected row, all of them intact.
         let mut ids = Vec::new();
         let mut failures = Vec::new();
-        let mut after = i64::MIN;
+        let mut after: Option<HostKey> = None;
         loop {
             let page = page::<M>(after, chunk, Some(&request.filter)).await?;
             let Some(last) = page.last() else { break };
-            after = *last;
+            after = Some(*last);
             for id in page {
                 ids.push(id);
                 for seal in &seals {
@@ -869,7 +873,7 @@ impl UpdateAndReseal {
         &self,
         stores: &KeyStores,
         request: &UpdateAndResealInput,
-        ids: &[i64],
+        ids: &[HostKey],
         seals: &[Compiled<M>],
         reason: &str,
     ) -> Result<u64, SentinelError> {
@@ -946,11 +950,11 @@ impl SealMissing {
         let reason = reason(stores, &options.reason)?;
         let mut report = ResealReport::default();
         for seal in &seals {
-            let mut after = i64::MIN;
+            let mut after: Option<HostKey> = None;
             loop {
                 let ids = page::<M>(after, options.chunk, None).await?;
                 let Some(last) = ids.last() else { break };
-                after = *last;
+                after = Some(*last);
                 for id in ids {
                     let outcome = baseline(stores, id, seal, &reason, options.actor.as_ref()).await;
                     tally(&mut report, outcome);
@@ -963,7 +967,7 @@ impl SealMissing {
 
 async fn baseline<M: Sealable>(
     stores: &KeyStores,
-    id: i64,
+    id: HostKey,
     seal: &Compiled<M>,
     reason: &str,
     actor: Option<&ModelRef>,

@@ -1,6 +1,14 @@
 //! The idempotency and nonce stores: `cache` (PHP's `CacheIdempotencyStore` /
 //! `CacheNonceStore`), stores a host registers, and the tables' connection.
 
+// Integer keys; `tests/string_keys.rs` covers the `uuid-*` / `ulid-*` key builds.
+#![cfg(not(any(
+    feature = "uuid-keys",
+    feature = "ulid-keys",
+    feature = "uuid-actor-keys",
+    feature = "ulid-actor-keys"
+)))]
+
 mod common;
 
 use std::sync::Arc;

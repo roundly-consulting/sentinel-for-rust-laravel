@@ -1,6 +1,14 @@
 //! Verify-on-retrieve, custom key stores, and the `sentinel:inspect`, `sentinel:install` and
 //! `sentinel:checkpoint --connection` commands.
 
+// Integer keys; `tests/string_keys.rs` covers the `uuid-*` / `ulid-*` key builds.
+#![cfg(not(any(
+    feature = "uuid-keys",
+    feature = "ulid-keys",
+    feature = "uuid-actor-keys",
+    feature = "ulid-actor-keys"
+)))]
+
 mod common;
 
 use std::sync::Arc;

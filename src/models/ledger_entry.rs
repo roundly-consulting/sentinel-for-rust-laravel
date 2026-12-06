@@ -12,7 +12,7 @@ pub struct LedgerEntry {
     /// The sealable's morph type.
     pub sealable_type: String,
     /// The sealable's key.
-    pub sealable_id: i64,
+    pub sealable_id: crate::HostKey,
     /// The seal name.
     pub seal: String,
     /// What happened.
@@ -36,7 +36,7 @@ pub struct LedgerEntry {
     /// The actor's morph type.
     pub actor_type: Option<String>,
     /// The actor's key.
-    pub actor_id: Option<i64>,
+    pub actor_id: Option<crate::ActorKey>,
     /// The reason given.
     pub reason: Option<String>,
     /// The entry MAC.
@@ -55,7 +55,7 @@ impl LedgerEntryFactory {
     fn definition(fake: &mut Faker) -> impl IntoCreate<LedgerEntry> {
         create!(LedgerEntry {
             sealable_type: "post",
-            sealable_id: fake.number(1_i64..=1_000_000),
+            sealable_id: crate::key_types::fake_host_key(fake),
             seal: "default",
             event: SealEvent::Sealed,
             version: 1_i64,

@@ -1,6 +1,14 @@
 //! Sentinel's key table stays on its own connection (`SENTINEL_DB_CONNECTION`, or the
 //! application's default), whatever connection the sealed model or the caller runs on.
 
+// Integer keys; `tests/string_keys.rs` covers the `uuid-*` / `ulid-*` key builds.
+#![cfg(not(any(
+    feature = "uuid-keys",
+    feature = "ulid-keys",
+    feature = "uuid-actor-keys",
+    feature = "ulid-actor-keys"
+)))]
+
 mod common;
 
 use laravel::config::database::ConnectionConfig;

@@ -59,11 +59,11 @@ impl std::fmt::Debug for IssuedNonce {
     }
 }
 
-fn subject_key(subject: Option<&ModelRef>) -> Result<(Option<String>, Option<i64>), SentinelError> {
+fn subject_key(subject: Option<&ModelRef>) -> Result<(Option<String>, Option<crate::ActorKey>), SentinelError> {
     match subject {
         None => Ok((None, None)),
         Some(subject) => {
-            let id = crate::support::int_key(&subject.id)?;
+            let id = crate::support::actor_key(subject)?;
             Ok((Some(subject.kind.clone()), Some(id)))
         }
     }
@@ -408,7 +408,7 @@ impl CacheNonceStore {
 
 fn subject_of(subject: Option<&ModelRef>) -> Result<Option<String>, SentinelError> {
     subject
-        .map(|subject| Ok(format!("{}:{}", subject.kind, crate::support::int_key(&subject.id)?)))
+        .map(|subject| Ok(format!("{}:{}", subject.kind, crate::support::actor_key(subject)?)))
         .transpose()
 }
 

@@ -2,6 +2,14 @@
 //! deleted-at column, `updated_at` or a computed field; a restore is an update; a delete
 //! tombstones. Pinned by the PHP `soft-deletes.json` golden.
 
+// Integer keys; `tests/string_keys.rs` covers the `uuid-*` / `ulid-*` key builds.
+#![cfg(not(any(
+    feature = "uuid-keys",
+    feature = "ulid-keys",
+    feature = "uuid-actor-keys",
+    feature = "ulid-actor-keys"
+)))]
+
 mod common;
 
 use laravel::db::{self, values};

@@ -18,7 +18,13 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.timestamp("revoked_at").precision(6).nullable();
             table.text("revocation_reason").nullable();
             table.string("label").length(191).nullable();
+            // `SENTINEL_ACTOR_KEY_TYPE`: the `uuid-actor-keys` / `ulid-actor-keys` feature picks the columns.
+            #[cfg(not(any(feature = "uuid-actor-keys", feature = "ulid-actor-keys")))]
             table.nullable_morphs("owner");
+            #[cfg(feature = "uuid-actor-keys")]
+            table.nullable_uuid_morphs("owner");
+            #[cfg(feature = "ulid-actor-keys")]
+            table.nullable_ulid_morphs("owner");
             table.timestamp("created_at").precision(6).nullable();
             table.timestamp("updated_at").precision(6).nullable();
             table.unique(["ring", "kid"]).name("sentinel_keys_ring_kid_unique");
