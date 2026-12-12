@@ -274,3 +274,34 @@ async fn a_key_type_other_than_the_build_stores_stops_the_boot() {
         .await;
     assert!(booted.is_ok(), "{:?}", booted.err().map(|error| error.to_string()));
 }
+
+// Laravel Rust binds a ULID upper case and PHP's `HasUlids` stores it lower case, so a cursor over
+// lower-case keys never moves: the scan stops with an error instead of repeating a page forever.
+#[cfg(feature = "ulid-keys")]
+#[laravel::test(app = keyed)]
+async fn scanning_lower_case_ulids_stops_instead_of_looping(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    register::<Article>();
+    for title in ["one", "two"] {
+        db::table("articles")
+            .insert(values! { id: laravel::str::ulid().to_string().to_ascii_lowercase(), title: title })
+            .await?;
+    }
+    let mut options = ScanOptions::new("article");
+    options.chunk = 1;
+    let api = sentinel().await?;
+    let scanned = tokio::time::timeout(std::time::Duration::from_secs(30), api.scan(options)).await;
+    let Ok(scanned) = scanned else {
+        panic!("it repeated a page forever");
+    };
+    // SQLite compares bytes: every lower-case key sorts after the upper-case cursor, so the walk
+    // must stop with an error. PostgreSQL's default collation orders letters case-insensitively,
+    // so there it may finish.
+    if std::env::var("DB_CONNECTION").map_or(true, |connection| connection == "sqlite") {
+        let Err(error) = scanned else {
+            panic!("the scan must stop with an error, got {scanned:?}");
+        };
+        assert!(error.to_string().contains("did not move past"), "{error}");
+    }
+    Ok(())
+}

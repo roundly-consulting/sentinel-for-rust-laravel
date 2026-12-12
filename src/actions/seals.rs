@@ -501,11 +501,23 @@ async fn page<M: Sealable>(
         Some(after) => query.filter(db::col(M::META.key.name()).gt(after)),
         None => query,
     };
-    Ok(query
+    let ids: Vec<HostKey> = query
         .order_by(db::col(M::META.key.name()))
         .limit(u64::try_from(chunk.max(1)).unwrap_or(u64::MAX))
         .pluck(M::META.key.name())
-        .await?)
+        .await?;
+    // A key at or before the cursor means the next page would repeat this one forever: Laravel
+    // Rust binds a ULID upper case, so lower-case ULIDs (PHP's `HasUlids`) all compare greater.
+    if let Some(after) = after
+        && ids.iter().any(|id| *id <= after)
+    {
+        return Err(laravel::Error::msg(format!(
+            "Paging [{}] stopped: the keys did not move past [{after}]. ULID keys must be stored upper case.",
+            M::META.table
+        ))
+        .into());
+    }
+    Ok(ids)
 }
 
 /// Verifies every row of a model type (the `sentinel:verify` scan).
