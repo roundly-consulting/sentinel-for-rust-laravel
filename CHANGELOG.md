@@ -54,6 +54,8 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 
 ### Fixed
 
+- The upkeep schedule reads `SENTINEL_SCHEDULE_*` trimmed, as the validation does: `off ` no longer
+  schedules the task daily, and `hourly ` runs hourly instead of daily.
 - `verify_signature` and `ensure_idempotency` answer 413 when the body can't be buffered (past
   `MAX_BODY_BYTES` or the route's body limit); before, a profile without a required digest ran the
   handler with an empty body, and the others answered 401 / 400.

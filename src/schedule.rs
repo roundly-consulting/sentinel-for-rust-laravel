@@ -34,6 +34,8 @@ pub(crate) fn tasks(config: &SentinelConfig) -> Vec<(&'static str, Vec<&'static 
     }
     let mut tasks = Vec::new();
     let mut add = |command, args, frequency: &str| {
+        // Trimmed, as the validation reads it: `off ` stays off, `hourly ` runs hourly.
+        let frequency = frequency.trim();
         if frequency != "off" && !frequency.is_empty() {
             tasks.push((command, args, frequency.to_owned()));
         }
@@ -61,5 +63,26 @@ pub(crate) fn register(app: &mut Registrar) {
         if !frequency(task, &every) {
             task.daily();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frequencies_are_read_trimmed_as_validation_reads_them() {
+        let mut config = SentinelConfig::default();
+        config.schedule.0 = true;
+        config.ledger.0 = true;
+        config.schedule_checkpoint = "off ".to_owned();
+        config.schedule_verify = " hourly ".to_owned();
+        config.schedule_prune = "weekly".to_owned();
+        let tasks = tasks(&config);
+        let names: Vec<(&str, &str)> = tasks
+            .iter()
+            .map(|(command, _, every)| (*command, every.as_str()))
+            .collect();
+        assert_eq!(names, [("sentinel:verify", "hourly"), ("sentinel:prune", "weekly")]);
     }
 }
