@@ -557,8 +557,22 @@ pub(crate) async fn verify<M: Sealable>(
     lock: bool,
     report_failure: bool,
 ) -> Result<VerificationResult, SentinelError> {
+    verify_reporting(stores, id, seal, context, true, lock, report_failure).await
+}
+
+/// [`verify`], with the ledger cross-check also off when `check_ledger` is false (PHP's
+/// `ScanSealsAction`: `$options->checkLedger && Settings::checkLedger()`).
+pub(crate) async fn verify_reporting<M: Sealable>(
+    stores: &KeyStores,
+    id: HostKey,
+    seal: &Compiled<M>,
+    context: VerificationContext,
+    check_ledger: bool,
+    lock: bool,
+    report_failure: bool,
+) -> Result<VerificationResult, SentinelError> {
     let config = stores.config();
-    let check_ledger = config.check_ledger.0 && config.ledger.0;
+    let check_ledger = check_ledger && config.check_ledger.0 && config.ledger.0;
     let result = evaluate(stores, id, seal, context, check_ledger, lock).await?;
     if report_failure && !result.is_intact() {
         report(&result).await;

@@ -54,6 +54,9 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 
 ### Fixed
 
+- `ScanOptions::check_ledger = false` turns the ledger cross-check off for the scan (PHP:
+  `$options->checkLedger && Settings::checkLedger()`); it was ignored and a ledger mismatch still
+  counted as stale.
 - Re-sealing a key envelope reads, decides and writes under a row lock in one transaction on the key
   connection (PHP's `DatabaseKeyStore::reseal`); a rotation, revocation or retirement committed in
   between was overwritten by an envelope sealed from the stale row, and the key turned unknown.

@@ -615,3 +615,21 @@ async fn seal_events_wait_for_the_commit() -> laravel::Result<()> {
     events.assert_dispatched_times::<ModelSealed>(1);
     Ok(())
 }
+
+/// `ScanOptions::check_ledger = false` skips the ledger cross-check (PHP's ScanSealsAction:
+/// `$options->checkLedger && Settings::checkLedger()`).
+#[laravel::test(app = common::sealing)]
+async fn a_scan_without_the_ledger_check_ignores_a_ledger_mismatch() -> laravel::Result<()> {
+    register::<Invoice>();
+    let api = sentinel().await?;
+    invoice("INV-41", 5).await?;
+    db::table("sentinel_ledger")
+        .update(values! { seal_mac: "AAAA" })
+        .await?;
+    let mut checked = ScanOptions::new("invoice").seal("financial");
+    assert_eq!(api.scan(checked.clone()).await?.count(VerificationStatus::Intact), 0);
+    checked.check_ledger = false;
+    let report = api.scan(checked).await?;
+    assert_eq!(report.count(VerificationStatus::Intact), 1, "{report:?}");
+    Ok(())
+}

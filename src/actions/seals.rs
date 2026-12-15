@@ -572,7 +572,16 @@ impl ScanSeals {
                 }
                 rows += 1;
                 for seal in &seals {
-                    let result = match engine::verify(stores, id, seal, VerificationContext::Command, false, true).await
+                    let result = match engine::verify_reporting(
+                        stores,
+                        id,
+                        seal,
+                        VerificationContext::Command,
+                        options.check_ledger,
+                        false,
+                        true,
+                    )
+                    .await
                     {
                         Ok(result) => result,
                         Err(error) => {
