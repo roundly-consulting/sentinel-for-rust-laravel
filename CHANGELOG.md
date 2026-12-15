@@ -54,6 +54,9 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 
 ### Fixed
 
+- `verify_signature` and `ensure_idempotency` answer 413 when the body can't be buffered (past
+  `MAX_BODY_BYTES` or the route's body limit); before, a profile without a required digest ran the
+  handler with an empty body, and the others answered 401 / 400.
 - An unknown `SENTINEL_ALGORITHM` / `SENTINEL_HTTP_ALGORITHM` stops the boot with
   `keys.rings.<ring>.algorithm must be a supported algorithm name`, as PHP's `Settings::ring` does
   (new `RingConfig::invalid_algorithm`); it was silently replaced by `hmac-sha256`.

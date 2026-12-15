@@ -20,7 +20,7 @@ use crate::stores::KeyStores;
 use crate::support::clock;
 
 /// The largest request body a signature or an idempotency fingerprint reads (16 MiB); a larger
-/// one is refused.
+/// one is refused with `413 Content Too Large`.
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Which signature profile `verify_signature` checks (the default profile when unnamed).
@@ -82,7 +82,9 @@ impl Idempotency {
     }
 }
 
-/// Reads the request body (bounded), hands back the request with the body restored.
+/// Reads the request body (bounded), hands back the request with the body restored. A body that
+/// can't be read in full (past [`MAX_BODY_BYTES`] or the route's limit) comes back empty and
+/// flagged, and the middleware answers `413 Content Too Large`.
 async fn buffer(request: Request) -> (Request, Bytes, bool) {
     let (parts, body) = request.into_http().into_parts();
     match Limited::new(body, MAX_BODY_BYTES).collect().await {
@@ -120,6 +122,10 @@ pub async fn verify_signature(request: Request, next: Next, profile: Profile) ->
     let config = SentinelConfig::current();
     let settings = signatures::profile(&config, profile.0.as_deref())?.clone();
     let (request, body, unavailable) = buffer(request).await;
+    if unavailable {
+        // Past what can be buffered: never run the handler with an empty body.
+        laravel::abort!(413);
+    }
     let message = Message::incoming(&request, body, unavailable);
     let stores = KeyStores::new(config.clone());
     let now = clock::seconds(clock::now());
@@ -288,11 +294,7 @@ pub async fn ensure_idempotency(request: Request, next: Next, mode: Idempotency)
     let scope = scope(&request).await?;
     let (request, body, unavailable) = buffer(request).await;
     if unavailable {
-        let error = SentinelError::Idempotency {
-            rejection: IdempotencyRejection::Invalid,
-            retry_after: None,
-        };
-        return reject(&config, &method, &route, error).await;
+        laravel::abort!(413);
     }
     let content_type = request.header("content-type").unwrap_or_default().to_owned();
     let idempotent = IdempotentRequest {

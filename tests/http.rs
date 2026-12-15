@@ -452,3 +452,67 @@ async fn a_logged_in_user_never_falls_back_to_the_ip_scope(app: Application) -> 
         .assert_ok();
     Ok(())
 }
+
+fn large_bodies() -> Application {
+    common::configure()
+        .with_config(|config, _| {
+            let config = config.section_mut::<sentinel_for_rust_laravel::SentinelConfig>();
+            let mut partner = RingConfig::new("config");
+            partner.key_id = Some("partner".to_owned());
+            partner.key = Some(Secret::new(SECRET));
+            config.rings.0.insert("partner".to_owned(), partner);
+            let http = config.rings.0.get_mut("http").unwrap();
+            http.driver = "config".to_owned();
+            http.previous = Secret::new(format!("partner|{}|{SECRET}", Algorithm::HmacSha256));
+            let mut lax = config.profiles.0["default"].clone();
+            lax.require_content_digest = false;
+            lax.components = Vec::new();
+            config.profiles.0.insert("lax".to_owned(), lax);
+            config.outbound.ring = "partner".to_owned();
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route
+                    .post("/large", signed_by)
+                    .middleware(laravel::http::middleware::LimitBody::none())
+                    .middleware(verify_signature(Profile::named("lax")));
+                route
+                    .post("/large-orders", order)
+                    .middleware(laravel::http::middleware::LimitBody::none())
+                    .middleware(ensure_idempotency(Idempotency::optional()));
+            });
+        })
+        .create()
+}
+
+/// A body past what the middleware buffers answers 413, instead of running the handler with an
+/// empty body (or answering 401 / 400).
+#[laravel::test(app = large_bodies)]
+async fn a_body_too_large_to_buffer_answers_413(app: Application) -> laravel::Result<()> {
+    let body = Bytes::from(vec![
+        b'a';
+        sentinel_for_rust_laravel::http::middleware::MAX_BODY_BYTES + 1
+    ]);
+    let request = http::Request::post("http://localhost/large")
+        .header("host", "localhost")
+        .body(body.clone())?;
+    let signed = sentinel()
+        .await?
+        .sign_request(
+            request,
+            "partner",
+            &SigningOptions::new().components(["@method", "@authority", "@path"]),
+        )
+        .await?;
+    let mut call = app.post("/large");
+    for (name, value) in signed.headers() {
+        call = call.header(name.as_str(), value.to_str().unwrap());
+    }
+    call.body(body.clone()).await.assert_status(413);
+    app.post("/large-orders")
+        .header("idempotency-key", "\"large-0000000001\"")
+        .body(body)
+        .await
+        .assert_status(413);
+    Ok(())
+}
