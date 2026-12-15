@@ -54,6 +54,9 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 
 ### Fixed
 
+- Re-sealing a key envelope reads, decides and writes under a row lock in one transaction on the key
+  connection (PHP's `DatabaseKeyStore::reseal`); a rotation, revocation or retirement committed in
+  between was overwritten by an envelope sealed from the stale row, and the key turned unknown.
 - The migrations create `sentinel_keys`, `sentinel_idempotency_keys` and `sentinel_nonces` on
   `SENTINEL_DB_CONNECTION` when it names another connection, where the stores read them (PHP's
   `getConnection()`); before, they landed on the default connection and the stores failed with "no

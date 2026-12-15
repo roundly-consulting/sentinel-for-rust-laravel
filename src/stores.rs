@@ -553,43 +553,65 @@ impl KeyStores {
         on_connection(self.connection().as_deref(), || self.reseal_on(ring, key_id, dry_run)).await
     }
 
+    /// Decides and writes under the row lock, in one transaction on the key connection (PHP's
+    /// `DatabaseKeyStore::reseal`): a key change committed between a plain read and the write
+    /// would otherwise be overwritten by an envelope sealed from the stale row.
     async fn reseal_on(&self, ring: &str, key_id: &str, dry_run: bool) -> Result<KeyReseal, SentinelError> {
-        let row = Key::query()
-            .filter(Key::ring.eq(ring))
-            .filter(Key::kid.eq(key_id))
-            .first()
-            .await?
-            .ok_or_else(|| SentinelError::UnknownKey {
-                ring: ring.to_owned(),
-                key_id: key_id.to_owned(),
-            })?;
-        let identity = identity_of(&row);
-        let opened = envelope::open(&identity, &row.envelope, false);
-        let outcome = match &opened {
-            Ok((_, version)) if *version == envelope::VERSION => ResealOutcome::Current,
-            Err(_) => ResealOutcome::Failed,
-            Ok(_) if self.config.require_bound_label.0 => ResealOutcome::Refused,
-            Ok(_) => ResealOutcome::Resealed,
-        };
+        let require_bound_label = self.config.require_bound_label.0;
+        let (ring_name, kid) = (ring.to_owned(), key_id.to_owned());
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<SentinelError>));
+        let kept = std::sync::Arc::clone(&slot);
+        let outcome = laravel::db::transaction(async move |_| {
+            let result = async {
+                let row = Key::query()
+                    .filter(Key::ring.eq(ring_name.as_str()))
+                    .filter(Key::kid.eq(kid.as_str()))
+                    .lock_for_update()
+                    .first()
+                    .await?
+                    .ok_or_else(|| SentinelError::UnknownKey {
+                        ring: ring_name.clone(),
+                        key_id: kid.clone(),
+                    })?;
+                let opened = envelope::open(&identity_of(&row), &row.envelope, false);
+                let outcome = match &opened {
+                    Ok((_, version)) if *version == envelope::VERSION => ResealOutcome::Current,
+                    Err(_) => ResealOutcome::Failed,
+                    Ok(_) if require_bound_label => ResealOutcome::Refused,
+                    Ok(_) => ResealOutcome::Resealed,
+                };
+                if outcome == ResealOutcome::Resealed
+                    && !dry_run
+                    && let Ok((data, _)) = opened
+                {
+                    let sealed = envelope::seal(&data)?;
+                    Key::query()
+                        .filter(Key::id.eq(row.id))
+                        .update()
+                        .envelope(sealed)
+                        .await?;
+                }
+                Ok::<(ResealOutcome, Option<String>), SentinelError>((outcome, row.label))
+            }
+            .await;
+            result.map_err(|error| {
+                *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                laravel::Error::msg("sentinel: key reseal rolled back")
+            })
+        })
+        .await;
+        if let Some(error) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            return Err(error);
+        }
+        let (outcome, label) = outcome?;
         if outcome == ResealOutcome::Failed {
             KeyIntegrityViolated::dispatch_for(ring, key_id).await;
-        }
-        if outcome == ResealOutcome::Resealed
-            && !dry_run
-            && let Ok((data, _)) = opened
-        {
-            let sealed = envelope::seal(&data)?;
-            Key::query()
-                .filter(Key::id.eq(row.id))
-                .update()
-                .envelope(sealed)
-                .await?;
         }
         Ok(KeyReseal {
             ring: ring.to_owned(),
             key_id: key_id.to_owned(),
             outcome,
-            label: row.label.clone(),
+            label,
         })
     }
 }

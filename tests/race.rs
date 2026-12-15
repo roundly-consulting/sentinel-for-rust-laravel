@@ -191,3 +191,74 @@ async fn a_deadlocked_sealed_write_reports_the_deadlock(app: Application) -> lar
     assert!(error.contains("conflict"), "{error}");
     Ok(())
 }
+
+fn pooled_logs() -> Application {
+    pooled_builder()
+        .with_config(|config, _| {
+            let config = config.section_mut::<SentinelConfig>();
+            config.rings.0.insert("logs".to_owned(), RingConfig::new("database"));
+        })
+        .create()
+}
+
+async fn logs_keys() -> laravel::Result<()> {
+    db::table("sentinel_keys")
+        .filter(db::col("ring").eq("logs"))
+        .delete()
+        .await?;
+    Ok(())
+}
+
+/// A re-seal racing a key change waits for the row lock and seals the changed key, instead of
+/// overwriting the change with an envelope sealed from the row it read before (PHP's
+/// `DatabaseKeyStore::reseal` runs under `lockForUpdate`).
+#[laravel::test(app = pooled_logs)]
+async fn a_reseal_racing_a_key_change_keeps_the_change(app: Application) -> laravel::Result<()> {
+    if common::on_sqlite() {
+        return Ok(());
+    }
+    migrate(&app).await;
+    logs_keys().await?;
+    let outcome = async {
+        let golden = common::golden("legacy-key-v1.json");
+        let row = &golden["row"];
+        let at: laravel::time::Timestamp = "2026-10-01T00:00:00Z".parse()?;
+        db::table("sentinel_keys")
+            .insert(db::values! {
+                ring: "logs",
+                kid: "billing-legacy",
+                algorithm: "hmac-sha256",
+                status: "verify_only",
+                envelope: row["envelope"].as_str().unwrap().to_owned(),
+                activates_at: at,
+                label: "billing service",
+                owner_type: row["owner_type"].as_str().unwrap().to_owned(),
+                owner_id: 1_i64,
+            })
+            .await?;
+        let (locked, held) = tokio::sync::oneshot::channel::<()>();
+        let holder = laravel::task::spawn(async move {
+            db::transaction(async move |_| {
+                sentinel()
+                    .await?
+                    .retire_key("logs", "billing-legacy")
+                    .await
+                    .map_err(laravel::Error::from)?;
+                let _ = locked.send(());
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                Ok::<(), laravel::Error>(())
+            })
+            .await
+        });
+        held.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+        sentinel().await?.reseal_key_envelopes(Some("logs"), false).await?;
+        holder.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
+        let keys = sentinel().await?.list_keys(Some("logs")).await?;
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        assert_eq!(keys[0].status.as_str(), "retired");
+        Ok::<(), laravel::Error>(())
+    }
+    .await;
+    logs_keys().await?;
+    outcome
+}
