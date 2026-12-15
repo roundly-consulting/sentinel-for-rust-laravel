@@ -40,10 +40,24 @@ async fn an_invalid_setting_stops_the_boot() {
         ("SENTINEL_SCHEDULE_PRUNE", "fortnightly"),
         // A string Gate ability can't be checked in Laravel Rust: never ignored silently.
         ("SENTINEL_ACKNOWLEDGE_ABILITY", "acknowledge-tampering"),
+        // An unknown algorithm is never silently replaced by hmac-sha256 (PHP's Settings::ring).
+        ("SENTINEL_ALGORITHM", "ED25519"),
+        ("SENTINEL_HTTP_ALGORITHM", "rsa"),
     ] {
         let booted = common::configure().with_env(key, value).create().boot().await;
         assert!(booted.is_err(), "{key}={value} booted");
     }
+    let error = common::configure()
+        .with_env("SENTINEL_ALGORITHM", "ED25519")
+        .create()
+        .boot()
+        .await
+        .expect_err("an unknown algorithm stops the boot")
+        .to_string();
+    assert!(
+        error.contains("keys.rings.default.algorithm") && error.contains("must be a supported algorithm name"),
+        "{error}"
+    );
 }
 
 #[laravel::test]

@@ -52,6 +52,9 @@ pub struct RingConfig {
     pub previous: Secret,
     /// The drivers of a `chain` ring, in order.
     pub drivers: Vec<String>,
+    /// A configured algorithm name (`SENTINEL_ALGORITHM` / `SENTINEL_HTTP_ALGORITHM`) that names no
+    /// supported algorithm: validation refuses it rather than fall back to `hmac-sha256`.
+    pub invalid_algorithm: Option<String>,
 }
 
 impl fmt::Debug for RingConfig {
@@ -79,6 +82,7 @@ impl RingConfig {
             public_key: None,
             previous: Secret::default(),
             drivers: vec!["config".to_owned(), "database".to_owned()],
+            invalid_algorithm: None,
         }
     }
 
@@ -98,17 +102,20 @@ fn blank(value: Option<String>) -> Option<String> {
 
 fn ring_from_env(env: &Env, prefix: &str, driver: &str, algorithms: &[Algorithm], previous: &str) -> RingConfig {
     let read = |name: &str| blank(env.get::<String>(&format!("{prefix}{name}")));
+    let algorithm = read("ALGORITHM");
     RingConfig {
         driver: read("KEY_DRIVER").unwrap_or_else(|| driver.to_owned()),
         algorithms: algorithms.to_vec(),
         key_id: read("KEY_ID"),
-        algorithm: read("ALGORITHM")
-            .and_then(|name| Algorithm::from_value(&name))
+        algorithm: algorithm
+            .as_deref()
+            .and_then(Algorithm::from_value)
             .unwrap_or(Algorithm::HmacSha256),
         key: read("KEY").map(Secret::new),
         public_key: read("PUBLIC_KEY"),
         previous: Secret::new(blank(env.get::<String>(previous)).unwrap_or_default()),
         drivers: vec!["config".to_owned(), "database".to_owned()],
+        invalid_algorithm: algorithm.filter(|name| Algorithm::from_value(name).is_none()),
     }
 }
 
@@ -750,6 +757,12 @@ fn validate_ring(drivers: &Drivers, name: &str, ring: &RingConfig) -> Result<(),
         if let Some(unknown) = ring.drivers.iter().find(|driver| !drivers.has_key_store(driver)) {
             return Err(crate::drivers::unknown_driver(name, unknown));
         }
+    }
+    if ring.invalid_algorithm.is_some() {
+        return Err(SentinelError::config(
+            format!("keys.rings.{name}.algorithm"),
+            "must be a supported algorithm name",
+        ));
     }
     if ring.algorithms.is_empty() {
         return Err(SentinelError::config(

@@ -54,6 +54,9 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 
 ### Fixed
 
+- An unknown `SENTINEL_ALGORITHM` / `SENTINEL_HTTP_ALGORITHM` stops the boot with
+  `keys.rings.<ring>.algorithm must be a supported algorithm name`, as PHP's `Settings::ring` does
+  (new `RingConfig::invalid_algorithm`); it was silently replaced by `hmac-sha256`.
 - `ScanOptions::check_ledger = false` turns the ledger cross-check off for the scan (PHP:
   `$options->checkLedger && Settings::checkLedger()`); it was ignored and a ledger mismatch still
   counted as stale.
