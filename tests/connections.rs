@@ -117,3 +117,41 @@ async fn key_lookups_ignore_the_callers_connection(app: Application) -> laravel:
     assert_eq!(keys.len(), 1);
     Ok(())
 }
+
+/// `SENTINEL_DB_CONNECTION` names a second connection; the migrations put the key, idempotency
+/// and nonce tables there, where the stores read them (PHP's migrations' `getConnection()`).
+fn keys_on_their_own_connection() -> Application {
+    common::configure()
+        .with_config(|config, _| {
+            config
+                .database
+                .connections
+                .insert("keys".to_owned(), ConnectionConfig::new("sqlite::memory:"));
+            let sentinel = config.section_mut::<sentinel_for_rust_laravel::SentinelConfig>();
+            sentinel.connection = Some("keys".to_owned());
+            sentinel.rings.0.get_mut("default").unwrap().driver = "database".to_owned();
+        })
+        .create()
+}
+
+#[laravel::test(app = keys_on_their_own_connection)]
+async fn the_migrations_create_the_store_tables_on_the_configured_connection() -> laravel::Result<()> {
+    if !common::on_sqlite() {
+        return Ok(()); // the second connection is an in-memory SQLite database
+    }
+    let api = sentinel().await?;
+    api.generate_key(GenerateKey::new("default", Algorithm::HmacSha256).key_id("db-1"))
+        .await?;
+    let call = sentinel_for_rust_laravel::idempotency::IdempotentCall::new("charge-1", "billing");
+    let run = api
+        .run_idempotent(&call, Box::new(|| Box::pin(async { Ok(serde_json::json!(5)) })))
+        .await?;
+    assert!(!run.replayed);
+    let nonce = api.issue_nonce("reset", Some(600), None).await?;
+    assert!(api.consume_nonce("reset", &nonce.value, None).await?);
+    let keys = laravel::db::connection("keys")?;
+    for table in ["sentinel_keys", "sentinel_idempotency_keys", "sentinel_nonces"] {
+        assert!(keys.schema().has_table(table).await?, "{table} on [keys]");
+    }
+    Ok(())
+}

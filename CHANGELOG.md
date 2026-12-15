@@ -54,6 +54,10 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 
 ### Fixed
 
+- The migrations create `sentinel_keys`, `sentinel_idempotency_keys` and `sentinel_nonces` on
+  `SENTINEL_DB_CONNECTION` when it names another connection, where the stores read them (PHP's
+  `getConnection()`); before, they landed on the default connection and the stores failed with "no
+  such table".
 - `--batch`, `--chunk`, `--limit` and `--max-findings` are range-checked as in PHP (`--batch` and
   `--chunk` 1–100000, `--max-findings` 0–1000000): anything else exits 2 before any work. The
   checkpoint action and the boot check refuse a batch size outside 1–100000 too.

@@ -1,10 +1,10 @@
 //! Nonces: issued one-time tokens and remembered (seen) values, by purpose and digest.
 
-use laravel::db::AnyTransaction;
+use laravel::db::AnyConnection;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    tx.schema()
-        .create("sentinel_nonces", |table| {
+pub async fn migrate(connection: &AnyConnection) -> laravel::Result<()> {
+    // On `SENTINEL_DB_CONNECTION` when it names another connection, where the stores read it.
+    crate::support::create_store_table(connection, "sentinel_nonces", |table| {
             table.id();
             table.string("purpose").length(128);
             table.string("digest").length(64);

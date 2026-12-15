@@ -230,6 +230,30 @@ pub(crate) async fn probe(query: laravel::db::Builder) -> bool {
         .is_ok()
 }
 
+/// Creates a key, idempotency or nonce table for a migration: on `SENTINEL_DB_CONNECTION` when it
+/// names another connection than the one migrating (PHP's migrations override `getConnection()`),
+/// else on `connection`. On the other connection an existing table is left alone, so migrating
+/// a second connection, or again after a fresh default database, doesn't fail.
+pub(crate) async fn create_store_table(
+    connection: &laravel::db::AnyConnection,
+    table: &str,
+    define: impl FnOnce(&mut laravel::db::schema::Blueprint),
+) -> laravel::Result<()> {
+    let configured = crate::config::SentinelConfig::current()
+        .connection
+        .filter(|name| !name.trim().is_empty() && name != connection.name());
+    match configured {
+        Some(name) => {
+            let other = laravel::db::connection(&name)?;
+            if other.schema().has_table(table).await? {
+                return Ok(());
+            }
+            other.schema().create(table, define).await
+        }
+        None => connection.schema().create(table, define).await,
+    }
+}
+
 /// The connection of the key, idempotency and nonce tables.
 pub(crate) fn tables_connection() -> Option<String> {
     key_connection(crate::config::SentinelConfig::current().connection.as_deref())

@@ -1,10 +1,10 @@
 //! Idempotency keys: one row per (scope, route, key) digest, its lease and stored response.
 
-use laravel::db::AnyTransaction;
+use laravel::db::AnyConnection;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    tx.schema()
-        .create("sentinel_idempotency_keys", |table| {
+pub async fn migrate(connection: &AnyConnection) -> laravel::Result<()> {
+    // On `SENTINEL_DB_CONNECTION` when it names another connection, where the stores read it.
+    crate::support::create_store_table(connection, "sentinel_idempotency_keys", |table| {
             table.id();
             table.string("key_digest").length(64);
             table.string("scope").length(255);
