@@ -616,7 +616,7 @@ async fn seal_events_wait_for_the_commit() -> laravel::Result<()> {
     Ok(())
 }
 
-/// `ScanOptions::check_ledger = false` skips the ledger cross-check (PHP's ScanSealsAction:
+/// `ScanOptions::check_ledger = false` skips the ledger cross-check (PHP's `ScanSealsAction`:
 /// `$options->checkLedger && Settings::checkLedger()`).
 #[laravel::test(app = common::sealing)]
 async fn a_scan_without_the_ledger_check_ignores_a_ledger_mismatch() -> laravel::Result<()> {
