@@ -277,10 +277,14 @@ impl SentinelApi for SentinelFake {
     }
 
     async fn verify_many(&self, models: &[ModelRef], seal: Option<&str>) -> Result<VerificationReport, SentinelError> {
+        for model in models {
+            self.record(Call::Verified(model.clone()));
+        }
         self.inner.verify_many(models, seal).await
     }
 
     async fn is_intact(&self, model: &ModelRef) -> Result<bool, SentinelError> {
+        self.record(Call::Verified(model.clone()));
         self.inner.is_intact(model).await
     }
 

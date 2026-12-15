@@ -54,6 +54,8 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 
 ### Fixed
 
+- `SentinelFake` records a verify for `is_intact` and for each model of `verify_many`, as PHP's fake
+  does; `model.is_intact()` followed by `assert_verified` panicked.
 - The upkeep schedule reads `SENTINEL_SCHEDULE_*` trimmed, as the validation does: `off ` no longer
   schedules the task daily, and `hourly ` runs hourly instead of daily.
 - `verify_signature` and `ensure_idempotency` answer 413 when the body can't be buffered (past

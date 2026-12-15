@@ -239,3 +239,36 @@ async fn the_fake_forwards_every_contract_method(app: Application) -> laravel::R
     fake.assert_signed_with("k1");
     Ok(())
 }
+
+/// `is_intact` and `verify_many` are verifies too: the fake records one per model, as PHP's
+/// fake does (`verifyAll` / `verifyManyIn` go through `verify`).
+#[laravel::test(app = common::sealing)]
+async fn the_fake_records_is_intact_and_verify_many(app: Application) -> laravel::Result<()> {
+    let fake = Arc::new(SentinelFake::new());
+    app.swap_as(Arc::clone(&fake) as Arc<dyn SentinelApi>);
+    let first = sentinel_for_rust_laravel::create(|| async {
+        Ok(create!(Invoice {
+            number: "F-2",
+            amount: 3_i64
+        })
+        .await?)
+    })
+    .await?;
+    assert!(first.is_intact().await?);
+    fake.assert_verified(&ModelRef::new("invoice", first.id));
+    let second = sentinel_for_rust_laravel::create(|| async {
+        Ok(create!(Invoice {
+            number: "F-3",
+            amount: 4_i64
+        })
+        .await?)
+    })
+    .await?;
+    let third = ModelRef::new("invoice", second.id);
+    sentinel()
+        .await?
+        .verify_many(std::slice::from_ref(&third), None)
+        .await?;
+    fake.assert_verified(&third);
+    Ok(())
+}
