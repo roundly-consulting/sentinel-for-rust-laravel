@@ -8,7 +8,7 @@ use laravel::testing::prelude::*;
 
 #[test]
 fn runtime_dependencies_follow_the_policy() {
-    testing_for_rust_laravel::deps::assert_runtime_deps_allowed(DIR, &["async-trait", "rsa"]);
+    testing_for_rust_laravel::deps::assert_runtime_deps_allowed(DIR, &["async-trait", "rsa", "p384", "p521"]);
 }
 
 #[test]
