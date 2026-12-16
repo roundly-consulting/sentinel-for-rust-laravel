@@ -24,16 +24,8 @@ jobs:
           path: ${{ github.event.repository.name }}
           persist-credentials: false
 
-      - name: Checkout unpublished roundly crates
-        env:
-          PRIVATE_REPOS_TOKEN: ${{ secrets.PRIVATE_REPOS_TOKEN }}
-          SECRETS: ${{ toJSON(secrets) }}
-        # Only the DEPLOY_KEY_* entries reach the script; the rest of the secrets go first.
-        run: |
-          DEPLOY_KEYS="$(jq -c 'with_entries(select(.key | startswith("DEPLOY_KEY_")))' <<<"$SECRETS")"
-          unset SECRETS
-          export DEPLOY_KEYS
-          bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
+      - name: Checkout sibling roundly crates
+        run: bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
@@ -62,16 +54,8 @@ jobs:
           path: ${{ github.event.repository.name }}
           persist-credentials: false
 
-      - name: Checkout unpublished roundly crates
-        env:
-          PRIVATE_REPOS_TOKEN: ${{ secrets.PRIVATE_REPOS_TOKEN }}
-          SECRETS: ${{ toJSON(secrets) }}
-        # Only the DEPLOY_KEY_* entries reach the script; the rest of the secrets go first.
-        run: |
-          DEPLOY_KEYS="$(jq -c 'with_entries(select(.key | startswith("DEPLOY_KEY_")))' <<<"$SECRETS")"
-          unset SECRETS
-          export DEPLOY_KEYS
-          bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
+      - name: Checkout sibling roundly crates
+        run: bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -120,12 +104,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { path: "${{ github.event.repository.name }}", persist-credentials: false }
-      - env: { PRIVATE_REPOS_TOKEN: "${{ secrets.PRIVATE_REPOS_TOKEN }}", SECRETS: "${{ toJSON(secrets) }}" }
-        run: |
-          DEPLOY_KEYS="$(jq -c 'with_entries(select(.key | startswith("DEPLOY_KEY_")))' <<<"$SECRETS")"
-          unset SECRETS
-          export DEPLOY_KEYS
-          bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
+      - run: bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: "${{ github.event.repository.name }}" }
@@ -149,12 +128,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { path: "${{ github.event.repository.name }}", persist-credentials: false }
-      - env: { PRIVATE_REPOS_TOKEN: "${{ secrets.PRIVATE_REPOS_TOKEN }}", SECRETS: "${{ toJSON(secrets) }}" }
-        run: |
-          DEPLOY_KEYS="$(jq -c 'with_entries(select(.key | startswith("DEPLOY_KEY_")))' <<<"$SECRETS")"
-          unset SECRETS
-          export DEPLOY_KEYS
-          bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
+      - run: bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: "${{ github.event.repository.name }}" }

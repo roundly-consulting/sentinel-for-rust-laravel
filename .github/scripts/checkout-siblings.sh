@@ -1,29 +1,13 @@
 #!/usr/bin/env bash
-# Clones the unpublished roundly crates this crate depends on by path, next to it, the same
-# layout as ~/Code/Packages. A dependency counts when its `path`, read relative to the manifest
-# that declares it, is a folder next to the repo (`../<repo>` in the root manifest,
-# `../../<repo>` in `macros/Cargo.toml`). Follows the cloned crates' own path dependencies too.
+# Clones the roundly crates this crate depends on by path, next to it, the same layout as
+# ~/Code/Packages. A dependency counts when its `path`, read relative to the manifest that
+# declares it, is a folder next to the repo (`../<repo>` in the root manifest, `../../<repo>` in
+# `macros/Cargo.toml`). Follows the cloned crates' own path dependencies too.
 #
-# Auth, first match wins:
-#   PRIVATE_REPOS_TOKEN  a read-only fine-grained token (Contents) for the private repos. Git gets
-#                        it as an HTTP header through its environment config, so it is never on
-#                        a command line and never written to a clone's .git/config.
-#   DEPLOY_KEYS          a JSON object holding a read-only deploy key per repo, DEPLOY_KEY_<REPO>
-#                        (<REPO> = repo name upper-cased, dashes as underscores). The workflow
-#                        passes only the DEPLOY_KEY_* entries of `toJSON(secrets)`; this script
-#                        filters again before it does anything else.
-# Both variables are dropped from the environment before git runs. Key files live in a private
-# temp folder that is removed on exit, failure included. No secret is ever echoed.
+# The repos are public, so the clones are anonymous HTTPS: no token, no key, no secret.
 # A crate whose roundly dependencies are all on crates.io has no path dependencies, so this
-# clones nothing and needs no secret.
+# clones nothing.
 set -euo pipefail
-
-token="${PRIVATE_REPOS_TOKEN:-}"
-deploy_keys="$(jq -c 'with_entries(select(.key | startswith("DEPLOY_KEY_")))' <<<"${DEPLOY_KEYS:-{\}}")"
-unset PRIVATE_REPOS_TOKEN DEPLOY_KEYS SECRETS
-
-keydir="$(mktemp -d)"
-trap 'rm -rf "$keydir"' EXIT
 
 root="$1"
 
@@ -66,33 +50,6 @@ siblings() {
         -not -path '*/.git/*' -print0)
 }
 
-clone() {
-    local dep="$1" secret key keyfile
-
-    if [[ -n "$token" ]]; then
-        GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')" \
-            git clone --depth 1 "https://github.com/roundly-consulting/${dep}.git" "$dep"
-        return 0
-    fi
-
-    secret="DEPLOY_KEY_$(tr '[:lower:]-' '[:upper:]_' <<<"$dep")"
-    key="$(jq -r --arg name "$secret" '.[$name] // empty' <<<"$deploy_keys")"
-    if [[ -z "$key" ]]; then
-        echo "::error::No PRIVATE_REPOS_TOKEN and no $secret secret to clone $dep" >&2
-        exit 1
-    fi
-    keyfile="$keydir/$dep"
-    (
-        umask 077
-        printf '%s\n' "$key" >"$keyfile"
-    )
-    GIT_SSH_COMMAND="ssh -i \"$keyfile\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
-        git clone --depth 1 "git@github.com:roundly-consulting/${dep}.git" "$dep"
-    rm -f "$keyfile"
-}
-
 queue=("$root")
 seen=" $root "
 
@@ -106,7 +63,7 @@ while ((${#queue[@]})); do
 
         if [[ ! -d "$dep" ]]; then
             echo "Cloning roundly-consulting/$dep"
-            clone "$dep"
+            git clone --depth 1 "https://github.com/roundly-consulting/${dep}.git" "$dep"
         fi
         queue+=("$dep")
     done < <(siblings "$crate" | sort -u)

@@ -19,16 +19,8 @@ jobs:
           path: ${{ github.event.repository.name }}
           persist-credentials: false
 
-      - name: Checkout unpublished roundly crates
-        env:
-          PRIVATE_REPOS_TOKEN: ${{ secrets.PRIVATE_REPOS_TOKEN }}
-          SECRETS: ${{ toJSON(secrets) }}
-        # Only the DEPLOY_KEY_* entries reach the script; the rest of the secrets go first.
-        run: |
-          DEPLOY_KEYS="$(jq -c 'with_entries(select(.key | startswith("DEPLOY_KEY_")))' <<<"$SECRETS")"
-          unset SECRETS
-          export DEPLOY_KEYS
-          bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
+      - name: Checkout sibling roundly crates
+        run: bash ${{ github.event.repository.name }}/.github/scripts/checkout-siblings.sh ${{ github.event.repository.name }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
