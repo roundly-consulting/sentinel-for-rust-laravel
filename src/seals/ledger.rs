@@ -99,7 +99,8 @@ impl RawEntry {
             actor: self
                 .actor_type
                 .as_ref()
-                .map(|kind| format!("{kind}:{}", self.actor_id.unwrap_or_default())),
+                .zip(self.actor_id)
+                .map(|(kind, id)| format!("{kind}:{id}")),
             reason: self.reason.clone(),
             at: self.occurred_at,
         })

@@ -14,9 +14,10 @@ compile_error!("enable one of the `ulid-actor-keys` and `uuid-actor-keys` featur
 /// with the `ulid-keys` / `uuid-keys` feature (`SENTINEL_KEY_TYPE`).
 #[cfg(not(any(feature = "ulid-keys", feature = "uuid-keys")))]
 pub type HostKey = i64;
-/// The id of a sealed model (the `ulid-keys` feature).
+/// The id of a sealed model (the `ulid-keys` feature), bound and stored lower case as PHP's
+/// `HasUlids` writes it.
 #[cfg(feature = "ulid-keys")]
-pub type HostKey = laravel::str::Ulid;
+pub type HostKey = package_toolkit_for_rust_laravel::ulid::LowerUlid;
 /// The id of a sealed model (the `uuid-keys` feature).
 #[cfg(feature = "uuid-keys")]
 pub type HostKey = laravel::str::Uuid;
@@ -26,9 +27,10 @@ pub type HostKey = laravel::str::Uuid;
 /// `uuid-actor-keys` feature (`SENTINEL_ACTOR_KEY_TYPE`).
 #[cfg(not(any(feature = "ulid-actor-keys", feature = "uuid-actor-keys")))]
 pub type ActorKey = i64;
-/// The id of an actor, key owner or nonce subject (the `ulid-actor-keys` feature).
+/// The id of an actor, key owner or nonce subject (the `ulid-actor-keys` feature), bound and
+/// stored lower case as PHP's `HasUlids` writes it.
 #[cfg(feature = "ulid-actor-keys")]
-pub type ActorKey = laravel::str::Ulid;
+pub type ActorKey = package_toolkit_for_rust_laravel::ulid::LowerUlid;
 /// The id of an actor, key owner or nonce subject (the `uuid-actor-keys` feature).
 #[cfg(feature = "uuid-actor-keys")]
 pub type ActorKey = laravel::str::Uuid;
@@ -60,8 +62,8 @@ pub const fn actor_key_type() -> &'static str {
 }
 
 /// `key` as a key of `T`, only in its canonical spelling: an integer as `5` or `"5"` (never
-/// `"05"`, `"+5"` or `" 5"`), a UUID in lowercase hyphenated form, a ULID in uppercase. So one row
-/// never answers to many spellings.
+/// `"05"`, `"+5"` or `" 5"`), a UUID in lowercase hyphenated form, a ULID in lowercase (PHP's
+/// `HasUlids` spelling). So one row never answers to many spellings.
 fn parse<T>(key: &RefKey, bigint: bool) -> Option<T>
 where
     T: std::str::FromStr + std::fmt::Display,
@@ -103,7 +105,7 @@ pub(crate) fn fake_host_key(fake: &mut laravel::model::Faker) -> HostKey {
     }
     #[cfg(feature = "ulid-keys")]
     {
-        fake.ulid()
+        fake.ulid().into()
     }
     #[cfg(feature = "uuid-keys")]
     {
@@ -137,15 +139,13 @@ mod tests {
     }
 
     #[test]
-    fn ulids_are_read_only_in_uppercase() {
-        let spelled = "01HZY3M5Q8V2N4K6R9T0W1X2Y3";
-        let parsed = parse::<laravel::str::Ulid>(&RefKey::String(spelled.into()), false);
+    fn ulids_are_read_only_in_lowercase() {
+        use package_toolkit_for_rust_laravel::ulid::LowerUlid;
+        let spelled = "01hzy3m5q8v2n4k6r9t0w1x2y3";
+        let parsed = parse::<LowerUlid>(&RefKey::String(spelled.into()), false);
         assert_eq!(parsed.map(|id| id.to_string()).as_deref(), Some(spelled));
-        assert_eq!(
-            parse::<laravel::str::Ulid>(&RefKey::String(spelled.to_lowercase()), false),
-            None
-        );
-        assert_eq!(parse::<laravel::str::Ulid>(&RefKey::Int(5), false), None);
+        assert_eq!(parse::<LowerUlid>(&RefKey::String(spelled.to_uppercase()), false), None);
+        assert_eq!(parse::<LowerUlid>(&RefKey::Int(5), false), None);
     }
 
     #[test]

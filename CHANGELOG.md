@@ -39,6 +39,10 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 ### Changed
 
 - Builds on Laravel Rust 0.3 (`laravel-rust = "0.3"`); migrations take 0.3's `Transaction` / `Connection`.
+- With `ulid-keys` / `ulid-actor-keys`, `HostKey` / `ActorKey` are the toolkit's `LowerUlid`: sealed-model,
+  actor, key-owner and nonce-subject ULIDs are bound and stored lower case, as PHP's `HasUlids` writes
+  them, and a scan pages through the rows PHP wrote. A ULID reference is read in lower case only
+  (breaking: it was upper case only), and a ledger entry's actor reads `kind:<lower-case id>` as in PHP.
 - The key, idempotency and nonce tables use the application's default connection when
   `SENTINEL_DB_CONNECTION` is unset, never the connection of the model or ledger being worked on.
 - The PHP twin's after-commit events (key lifecycle, `ModelSealed`, `SealRemoved`,

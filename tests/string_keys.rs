@@ -56,7 +56,7 @@ fn new_host_key() -> HostKey {
     }
     #[cfg(feature = "ulid-keys")]
     {
-        laravel::str::ulid()
+        HostKey::generate()
     }
 }
 
@@ -67,7 +67,7 @@ fn new_actor_key() -> ActorKey {
     }
     #[cfg(feature = "ulid-actor-keys")]
     {
-        laravel::str::ulid()
+        ActorKey::generate()
     }
 }
 
@@ -275,14 +275,14 @@ async fn a_key_type_other_than_the_build_stores_stops_the_boot() {
     assert!(booted.is_ok(), "{:?}", booted.err().map(|error| error.to_string()));
 }
 
-// Laravel Rust binds a ULID upper case and PHP's `HasUlids` stores it lower case, so a cursor over
-// lower-case keys never moves: the scan stops with an error instead of repeating a page forever.
+// Q28: ULID keys bind lower case, as PHP's `HasUlids` stores them, so a scan pages through the rows
+// PHP wrote: the cursor moves past each lower-case key.
 #[cfg(feature = "ulid-keys")]
 #[laravel::test(app = keyed)]
-async fn scanning_lower_case_ulids_stops_instead_of_looping(app: Application) -> laravel::Result<()> {
+async fn scanning_lower_case_ulids_walks_every_row(app: Application) -> laravel::Result<()> {
     let _ = &app;
     register::<Article>();
-    for title in ["one", "two"] {
+    for title in ["one", "two", "three"] {
         db::table("articles")
             .insert(values! { id: laravel::str::ulid().to_string().to_ascii_lowercase(), title: title })
             .await?;
@@ -294,14 +294,33 @@ async fn scanning_lower_case_ulids_stops_instead_of_looping(app: Application) ->
     let Ok(scanned) = scanned else {
         panic!("it repeated a page forever");
     };
-    // SQLite compares bytes: every lower-case key sorts after the upper-case cursor, so the walk
-    // must stop with an error. PostgreSQL's default collation orders letters case-insensitively,
-    // so there it may finish.
-    if std::env::var("DB_CONNECTION").map_or(true, |connection| connection == "sqlite") {
-        let Err(error) = scanned else {
-            panic!("the scan must stop with an error, got {scanned:?}");
-        };
-        assert!(error.to_string().contains("did not move past"), "{error}");
-    }
+    assert_eq!(scanned?.scanned, 3);
+    Ok(())
+}
+
+// Q28: a sealed model's ULID and its actor's are stored lower case, as PHP's `HasUlids` writes them.
+#[cfg(all(feature = "ulid-keys", feature = "ulid-actor-keys"))]
+#[laravel::test(app = keyed)]
+async fn ulid_keys_are_stored_lower_case(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let post = article("hello").await?;
+    let editor = ModelRef::new("member", new_actor_key());
+    sentinel()
+        .await?
+        .seal(SealRequest::new(ModelRef::of(&post)).actor(editor.clone()))
+        .await?;
+    let stored = |column: &'static str| async move {
+        db::table("sentinel_seals")
+            .select([column])
+            .pluck::<String>(column)
+            .await
+    };
+    assert_eq!(stored("sealable_id").await?, vec![post.id.to_string().to_lowercase()]);
+    assert_eq!(
+        stored("sealed_by_id").await?,
+        vec![editor.id.to_string().to_lowercase()]
+    );
+    let ids: Vec<String> = db::table("articles").select(["id"]).pluck("id").await?;
+    assert_eq!(ids, vec![post.id.to_string().to_lowercase()]);
     Ok(())
 }

@@ -506,13 +506,13 @@ async fn page<M: Sealable>(
         .limit(u64::try_from(chunk.max(1)).unwrap_or(u64::MAX))
         .pluck(M::META.key.name())
         .await?;
-    // A key at or before the cursor means the next page would repeat this one forever: Laravel
-    // Rust binds a ULID upper case, so lower-case ULIDs (PHP's `HasUlids`) all compare greater.
+    // A key at or before the cursor means the next page would repeat this one forever: ULIDs bind
+    // lower case (PHP's `HasUlids`), so a table that mixes cases doesn't page in time order.
     if let Some(after) = after
         && ids.iter().any(|id| *id <= after)
     {
         return Err(laravel::Error::msg(format!(
-            "Paging [{}] stopped: the keys did not move past [{after}]. ULID keys must be stored upper case.",
+            "Paging [{}] stopped: the keys did not move past [{after}]. ULID keys must be stored lower case.",
             M::META.table
         ))
         .into());
