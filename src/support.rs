@@ -235,7 +235,7 @@ pub(crate) async fn probe(query: laravel::db::Builder) -> bool {
 /// else on `connection`. On the other connection an existing table is left alone, so migrating
 /// a second connection, or again after a fresh default database, doesn't fail.
 pub(crate) async fn create_store_table(
-    connection: &laravel::db::AnyConnection,
+    connection: &laravel::db::Connection,
     table: &str,
     define: impl FnOnce(&mut laravel::db::schema::Blueprint),
 ) -> laravel::Result<()> {

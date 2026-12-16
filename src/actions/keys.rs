@@ -682,7 +682,7 @@ impl VerifyMac {
 ///   until the commit the locking reads of the signers keep a racing rotation waiting.
 /// - SQLite: none needed: one writer at a time.
 mod ring_lock {
-    use laravel::db::{AnyConnection, Driver};
+    use laravel::db::{Connection, Driver};
 
     use crate::error::SentinelError;
 
@@ -691,7 +691,7 @@ mod ring_lock {
 
     /// Runs `work` in a transaction on `connection`, holding the ring's lock throughout.
     pub(super) async fn transaction<T, F>(
-        connection: &AnyConnection,
+        connection: &Connection,
         ring: &str,
         attempts: u32,
         work: F,

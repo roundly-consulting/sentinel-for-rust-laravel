@@ -269,7 +269,9 @@ impl<M: Sealable> ValidationRule for Intact<M> {
         let Some(value) = field.value else { return Ok(()) };
         let lift = |error: SentinelError| RuleError::Failed(laravel::Error::from(error));
         let Some(id) = self.find(value).await.map_err(lift)? else {
-            return Err(field.reject(Message::rule("exists")));
+            // The built-in `exists` wording (0.3 keeps `Message::rule` crate-private); a `.message()` on the
+            // rule still overrides it.
+            return Err(field.reject(Message::new("The selected :attribute is invalid.")));
         };
         crate::register::<M>();
         let model = package_toolkit_for_rust_laravel::reference::ModelRef::new(M::META.morph, id);

@@ -28,7 +28,7 @@ single-use nonces and RFC 9421 HTTP message signatures. The Rust twin of
 
 ## Installation
 
-Requires Rust 1.99 and Laravel Rust 0.2.
+Requires Rust 1.99 and Laravel Rust 0.3.
 
 ```bash
 cargo add sentinel-for-rust-laravel

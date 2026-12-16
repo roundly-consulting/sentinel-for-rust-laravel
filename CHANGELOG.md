@@ -38,6 +38,7 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 
 ### Changed
 
+- Builds on Laravel Rust 0.3 (`laravel-rust = "0.3"`); migrations take 0.3's `Transaction` / `Connection`.
 - The key, idempotency and nonce tables use the application's default connection when
   `SENTINEL_DB_CONNECTION` is unset, never the connection of the model or ledger being worked on.
 - The PHP twin's after-commit events (key lifecycle, `ModelSealed`, `SealRemoved`,

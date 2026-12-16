@@ -1,8 +1,8 @@
 //! Ledger checkpoints: each one MACs a batch of entries chained onto the previous root.
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("sentinel_checkpoints", |table| {
             table.id();

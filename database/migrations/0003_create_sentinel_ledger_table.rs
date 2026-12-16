@@ -1,8 +1,8 @@
 //! The append-only ledger: one `MACed` entry per seal event, claimed by a checkpoint later.
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("sentinel_ledger", |table| {
             table.id();

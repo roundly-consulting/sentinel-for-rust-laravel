@@ -1,8 +1,8 @@
 //! The current seal of each sealed row: its MAC, manifest and field tags.
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("sentinel_seals", |table| {
             table.id();

@@ -1,9 +1,9 @@
 //! Key rings with the `database` driver: one row per key, its material sealed in an AES-256-GCM
 //! envelope bound to the row's identity (`sentinel.key/2`).
 
-use laravel::db::AnyConnection;
+use laravel::db::Connection;
 
-pub async fn migrate(connection: &AnyConnection) -> laravel::Result<()> {
+pub async fn migrate(connection: &Connection) -> laravel::Result<()> {
     // On `SENTINEL_DB_CONNECTION` when it names another connection, where the stores read it.
     crate::support::create_store_table(connection, "sentinel_keys", |table| {
             table.id();
