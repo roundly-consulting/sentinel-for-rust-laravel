@@ -4,6 +4,16 @@ All notable changes to `sentinel-for-rust-laravel` are documented in this file. 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- Builds on Laravel Rust 0.4 (`laravel-rust = "0.4"`) and `crypto-for-rust-laravel` 0.2.
+- **Breaking:** with `ulid-keys` / `ulid-actor-keys`, `HostKey` / `ActorKey` are Laravel Rust's
+  `laravel::str::Ulid` (lower case, as PHP's `HasUlids` stores them) instead of the toolkit's removed
+  `LowerUlid`. Keys still bind and store lower case; a key given in another spelling (upper or mixed
+  case) still names no row.
+
 ## 0.1.0 - 2026-12-16
 
 ### Added

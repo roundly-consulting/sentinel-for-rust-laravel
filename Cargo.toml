@@ -1,6 +1,6 @@
 [package]
 name = "sentinel-for-rust-laravel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Tamper-evident models, an append-only ledger with checkpoints, rotating key rings, RFC 9421 HTTP message signatures, idempotency keys and nonces for Laravel Rust."
@@ -33,9 +33,9 @@ ulid-actor-keys = []
 features = ["sqlite"]
 
 [dependencies]
-laravel-rust = { version = "0.3", default-features = false, features = ["database"] }
-package-toolkit-for-rust-laravel = { version = "0.1", features = ["database"] }
-crypto-for-rust-laravel = { version = "0.1" }
+laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
+package-toolkit-for-rust-laravel = { version = "0.2", features = ["database"] }
+crypto-for-rust-laravel = { version = "0.2" }
 bytes = "1"
 http = "1"
 http-body = "1"
@@ -49,8 +49,8 @@ tracing = "0.1"
 zeroize = "1"
 
 [dev-dependencies]
-laravel-rust = { version = "0.3", default-features = false, features = ["database-sqlite"] }
-testing-for-rust-laravel = { version = "0.1", features = ["schema"] }
+laravel-rust = { version = "0.4", default-features = false, features = ["database-sqlite"] }
+testing-for-rust-laravel = { version = "0.2", features = ["schema"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints.rust]

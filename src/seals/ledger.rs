@@ -453,7 +453,9 @@ pub(crate) async fn checkpoint(
     let made = loop {
         attempt += 1;
         let stores = stores.clone();
-        let outcome = db::transaction(async move |_| batch(&stores, size).await.map_err(laravel::Error::from)).await;
+        // Boxed: the batch's future is ~17 KB on Laravel Rust 0.4 (clippy `large_futures`).
+        let outcome =
+            db::transaction(async move |_| Box::pin(batch(&stores, size)).await.map_err(laravel::Error::from)).await;
         match outcome {
             Ok(made) => break made,
             Err(error) => {

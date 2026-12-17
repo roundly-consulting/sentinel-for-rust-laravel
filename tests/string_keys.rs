@@ -56,7 +56,7 @@ fn new_host_key() -> HostKey {
     }
     #[cfg(feature = "ulid-keys")]
     {
-        HostKey::generate()
+        laravel::str::ulid()
     }
 }
 
@@ -67,7 +67,7 @@ fn new_actor_key() -> ActorKey {
     }
     #[cfg(feature = "ulid-actor-keys")]
     {
-        ActorKey::generate()
+        laravel::str::ulid()
     }
 }
 

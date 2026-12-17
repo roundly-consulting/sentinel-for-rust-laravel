@@ -17,7 +17,7 @@ pub type HostKey = i64;
 /// The id of a sealed model (the `ulid-keys` feature), bound and stored lower case as PHP's
 /// `HasUlids` writes it.
 #[cfg(feature = "ulid-keys")]
-pub type HostKey = package_toolkit_for_rust_laravel::ulid::LowerUlid;
+pub type HostKey = laravel::str::Ulid;
 /// The id of a sealed model (the `uuid-keys` feature).
 #[cfg(feature = "uuid-keys")]
 pub type HostKey = laravel::str::Uuid;
@@ -30,7 +30,7 @@ pub type ActorKey = i64;
 /// The id of an actor, key owner or nonce subject (the `ulid-actor-keys` feature), bound and
 /// stored lower case as PHP's `HasUlids` writes it.
 #[cfg(feature = "ulid-actor-keys")]
-pub type ActorKey = package_toolkit_for_rust_laravel::ulid::LowerUlid;
+pub type ActorKey = laravel::str::Ulid;
 /// The id of an actor, key owner or nonce subject (the `uuid-actor-keys` feature).
 #[cfg(feature = "uuid-actor-keys")]
 pub type ActorKey = laravel::str::Uuid;
@@ -105,7 +105,7 @@ pub(crate) fn fake_host_key(fake: &mut laravel::model::Faker) -> HostKey {
     }
     #[cfg(feature = "ulid-keys")]
     {
-        fake.ulid().into()
+        fake.ulid()
     }
     #[cfg(feature = "uuid-keys")]
     {
@@ -140,12 +140,16 @@ mod tests {
 
     #[test]
     fn ulids_are_read_only_in_lowercase() {
-        use package_toolkit_for_rust_laravel::ulid::LowerUlid;
+        use laravel::str::Ulid;
         let spelled = "01hzy3m5q8v2n4k6r9t0w1x2y3";
-        let parsed = parse::<LowerUlid>(&RefKey::String(spelled.into()), false);
+        let parsed = parse::<Ulid>(&RefKey::String(spelled.into()), false);
         assert_eq!(parsed.map(|id| id.to_string()).as_deref(), Some(spelled));
-        assert_eq!(parse::<LowerUlid>(&RefKey::String(spelled.to_uppercase()), false), None);
-        assert_eq!(parse::<LowerUlid>(&RefKey::Int(5), false), None);
+        assert_eq!(parse::<Ulid>(&RefKey::String(spelled.to_uppercase()), false), None);
+        assert_eq!(
+            parse::<Ulid>(&RefKey::String("01Hzy3m5q8v2n4k6r9t0w1x2y3".into()), false),
+            None
+        );
+        assert_eq!(parse::<Ulid>(&RefKey::Int(5), false), None);
     }
 
     #[test]

@@ -238,10 +238,10 @@ impl<M: Sealable> Intact<M> {
     }
 
     async fn find(&self, value: &InputValue) -> Result<Option<crate::HostKey>, SentinelError> {
-        let text = match value {
-            InputValue::String(text) => text.clone(),
-            InputValue::Number(number) => number.as_str().to_owned(),
-            _ => return Ok(None),
+        let text = match (value.as_str(), value.as_number()) {
+            (Some(text), _) => text.to_owned(),
+            (None, Some(number)) => number.as_str().to_owned(),
+            (None, None) => return Ok(None),
         };
         let column = self.column.as_deref().unwrap_or(M::META.key.name());
         if !identifiers::is_column(column) {
