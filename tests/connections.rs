@@ -47,26 +47,75 @@ impl Sealable for SecondaryInvoice {
 
 impl HasSeals for SecondaryInvoice {}
 
-fn database_ring() -> Application {
-    common::create_with(|config| config.rings.0.get_mut("default").unwrap().driver = "database".to_owned())
+fn on_mysql() -> bool {
+    std::env::var("DB_CONNECTION").is_ok_and(|connection| connection == "mysql")
+}
+
+/// The default ring on the database store. MySQL commits the test's transaction (and drops its
+/// savepoints) at the first DDL statement, and migrating the second connection is DDL: there each
+/// test runs on a database of its own (`database`), without the test transaction.
+fn database_ring_on(database: &str) -> Application {
+    let builder = if on_mysql() {
+        let url = std::env::var("DATABASE_URL").unwrap_or_default();
+        let (base, name) = url.rsplit_once('/').unwrap_or((url.as_str(), "testing"));
+        common::configure_without_refresh().with_envs([("DATABASE_URL", format!("{base}/{name}_{database}"))])
+    } else {
+        common::configure()
+    };
+    builder
+        .with_config(|config, _| {
+            config
+                .section_mut::<sentinel_for_rust_laravel::SentinelConfig>()
+                .rings
+                .0
+                .get_mut("default")
+                .unwrap()
+                .driver = "database".to_owned();
+        })
+        .create()
+}
+
+fn database_ring_seal() -> Application {
+    database_ring_on("sentinel_seal")
+}
+
+fn database_ring_keys() -> Application {
+    database_ring_on("sentinel_keys")
+}
+
+/// The default database migrated afresh where no test transaction resets it (MySQL).
+async fn fresh(app: &Application) {
+    if on_mysql() {
+        app.command("migrate:fresh --force").await.assert_successful();
+    }
 }
 
 /// A second, empty database with every table, so a key lookup that strays onto it finds no key
 /// instead of failing on a missing table: in memory on SQLite, a database of its own (`name`) on
-/// PostgreSQL.
+/// PostgreSQL and MySQL.
 async fn secondary(app: &Application, name: &str) -> laravel::Result<()> {
     let url = match std::env::var("DATABASE_URL") {
         Ok(base) if !common::on_sqlite() => {
             // Outside the test's transaction: CREATE DATABASE can't run inside one.
             let admin = laravel::db::manager().connect(ConnectionConfig::new(base.clone()))?;
             // Static SQL only (the query API takes no runtime strings): one pair per test.
-            let (drop, create) = match name {
-                "sentinel_secondary_seal" => (
+            // `with (force)` is PostgreSQL's; MySQL drops a database other sessions still use.
+            let mysql = std::env::var("DB_CONNECTION").is_ok_and(|connection| connection == "mysql");
+            let (drop, create) = match (name, mysql) {
+                ("sentinel_secondary_seal", false) => (
                     "drop database if exists sentinel_secondary_seal with (force)",
                     "create database sentinel_secondary_seal",
                 ),
-                _ => (
+                ("sentinel_secondary_seal", true) => (
+                    "drop database if exists sentinel_secondary_seal",
+                    "create database sentinel_secondary_seal",
+                ),
+                (_, false) => (
                     "drop database if exists sentinel_secondary_keys with (force)",
+                    "create database sentinel_secondary_keys",
+                ),
+                (_, true) => (
+                    "drop database if exists sentinel_secondary_keys",
                     "create database sentinel_secondary_keys",
                 ),
             };
@@ -84,10 +133,11 @@ async fn secondary(app: &Application, name: &str) -> laravel::Result<()> {
     Ok(())
 }
 
-#[laravel::test(app = database_ring)]
+#[laravel::test(app = database_ring_seal)]
 async fn a_model_on_another_connection_seals_with_the_default_connections_keys(
     app: Application,
 ) -> laravel::Result<()> {
+    fresh(&app).await;
     secondary(&app, "sentinel_secondary_seal").await?;
     sentinel()
         .await?
@@ -107,8 +157,9 @@ async fn a_model_on_another_connection_seals_with_the_default_connections_keys(
     Ok(())
 }
 
-#[laravel::test(app = database_ring)]
+#[laravel::test(app = database_ring_keys)]
 async fn key_lookups_ignore_the_callers_connection(app: Application) -> laravel::Result<()> {
+    fresh(&app).await;
     secondary(&app, "sentinel_secondary_keys").await?;
     let api = sentinel().await?;
     api.generate_key(GenerateKey::new("default", Algorithm::HmacSha256).key_id("db-1"))

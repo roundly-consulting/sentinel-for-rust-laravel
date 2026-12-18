@@ -115,6 +115,11 @@ pub fn on_sqlite() -> bool {
 }
 
 pub fn configure() -> ApplicationBuilder {
+    configure_without_refresh().refresh_database()
+}
+
+/// [`configure`] without the test transaction: for MySQL tests that run DDL, which commits it.
+pub fn configure_without_refresh() -> ApplicationBuilder {
     testing_for_rust_laravel::app::configure(DIR, SentinelServiceProvider)
         .with_envs([
             (
@@ -137,7 +142,6 @@ pub fn configure() -> ApplicationBuilder {
             ),
         ])
         .with_migrations(fixture_migrations())
-        .refresh_database()
 }
 
 pub fn create() -> Application {
