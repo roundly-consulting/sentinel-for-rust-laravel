@@ -53,6 +53,13 @@ jobs:
                  | .[] | "\(.name) \(.version) \(if .features.sqlite then "sqlite" else "-" end)"' \
             <<< "$metadata" > "$RUNNER_TEMP/packages.txt"
           cat "$RUNNER_TEMP/packages.txt"
+          # The committed Cargo.lock records the workspace's local path overrides; resolving here
+          # rewrites it from crates.io. That is the only change allowed before publishing.
+          changed=$(git status --porcelain | grep -v ' Cargo.lock$' || true)
+          if [ -n "$changed" ]; then
+            echo "::error::unexpected changes before publish: $changed"
+            exit 1
+          fi
 
       - name: Authenticate with crates.io
         id: auth
@@ -69,8 +76,8 @@ jobs:
               continue
             fi
             if [ "$feature" = "-" ]; then
-              cargo publish -p "$name"
+              cargo publish --allow-dirty -p "$name"
             else
-              cargo publish -p "$name" --features "$feature"
+              cargo publish --allow-dirty -p "$name" --features "$feature"
             fi
           done < "$RUNNER_TEMP/packages.txt"
